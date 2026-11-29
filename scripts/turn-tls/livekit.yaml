@@ -1,0 +1,27 @@
+# LiveKit for scripts/turn-tls/run.sh: only TURN over TLS (behind Caddy on 443), no TURN/UDP,
+# so a relay-only browser can get media through 443 and nothing else.
+port: 7880
+rtc:
+  tcp_port: 0
+  port_range_start: 50300
+  port_range_end: 50400
+  use_external_ip: false
+  node_ip: 10.99.0.1
+  ips:
+    includes:
+      - 10.99.0.1/32
+turn:
+  enabled: true
+  domain: turn.wc.test
+  tls_port: 5349
+  external_tls: true
+  udp_port: 0
+  relay_range_start: 50500
+  relay_range_end: 50600
+  # The test "public IP" is private (10.99.0.1), which LiveKit TURN refuses to relay to by default (anti-SSRF).
+  # Production relays to its real public IP, which is not restricted, so it needs no such line.
+  allow_restricted_peer_cidrs:
+    - 10.99.0.1/32
+logging:
+  level: debug
+  pion_level: info

@@ -1,0 +1,43 @@
+# Port 443 carries HTTPS and TURN over TLS (corporate networks that only allow 443/TCP).
+# Host names come from the server .env (WC_API_HOST, WC_LK_HOST, WC_TURN_HOST), passed in by deploy/compose.prod.yml.
+# caddy-l4 (deploy/caddy/Dockerfile) looks at the TLS SNI of each new connection before the HTTP server does:
+# WC_TURN_HOST -> TLS ends here (certificate below) -> LiveKit TURN on 127.0.0.1:5349 (external_tls).
+# Every other name falls through to the sites below unchanged. Proven locally by scripts/turn-tls/run.sh.
+{
+	servers :443 {
+		listener_wrappers {
+			layer4 {
+				@turn tls sni {$WC_TURN_HOST}
+				route @turn {
+					tls
+					proxy tcp/127.0.0.1:5349
+				}
+			}
+			tls
+		}
+	}
+}
+
+{$WC_API_HOST} {
+	encode gzip
+	request_body {
+		max_size 1MB
+	}
+	reverse_proxy 127.0.0.1:3150
+}
+
+# LiveKit signalling (websocket) and its Twirp API (RoomService calls from the API).
+{$WC_LK_HOST} {
+	reverse_proxy 127.0.0.1:7880
+}
+
+# Only here so Caddy gets and renews the certificate layer4 uses for TURN. Its HTTPS traffic never arrives
+# (layer4 takes the name), so the ACME TLS-ALPN challenge cannot work on 443: use the HTTP challenge on port 80.
+{$WC_TURN_HOST} {
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
+	respond "TURN over TLS" 200
+}

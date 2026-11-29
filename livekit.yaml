@@ -1,0 +1,28 @@
+# LiveKit dev config. API keys come from LIVEKIT_KEYS (see .env).
+port: 7880
+bind_addresses:
+  - 127.0.0.1
+rtc:
+  # ICE-over-TCP (7881) is off: its listener ignores bind_addresses and would
+  # listen on every interface of this host. Enable it on a dedicated media host.
+  tcp_port: 0
+  port_range_start: 50100
+  port_range_end: 50200
+  use_external_ip: false
+  node_ip: 127.0.0.1
+  # Without this the server drops loopback candidates and offers none at all, so no browser
+  # on this host ever gets media ("could not establish pc connection"). Dev only.
+  enable_loopback_candidate: true
+  ips:
+    includes:
+      - 127.0.0.1/32
+webhook:
+  # Key name must match LIVEKIT_API_KEY in .env (the secret stays in .env).
+  api_key: devkey
+  urls:
+    - http://127.0.0.1:3150/livekit/webhook
+# Egress (recordings) only reaches LiveKit through Redis. Port: WC_DEV_REDIS_PORT in docker-compose.yml.
+redis:
+  address: 127.0.0.1:6390
+logging:
+  level: info

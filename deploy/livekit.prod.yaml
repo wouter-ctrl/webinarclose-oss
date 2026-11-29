@@ -1,0 +1,34 @@
+# LiveKit production config. scripts/activate.sh fills in the placeholders (LiveKit key name, WC_PUBLIC_NIC, WC_TURN_HOST) and writes
+# $WC_BASE/livekit.yaml; the secret only comes from LIVEKIT_KEYS (server .env).
+port: 7880
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 60000
+  use_external_ip: true
+  # Only the public NIC (WC_PUBLIC_NIC, default eth0): docker bridge addresses are useless ICE candidates for browsers.
+  interfaces:
+    includes:
+      - __WC_PUBLIC_NIC__
+turn:
+  enabled: true
+  # TURN over TLS for networks that only allow 443/TCP. Caddy (deploy/Caddyfile) ends TLS for this name on 443
+  # and passes plain TCP to tls_port here (external_tls). LiveKit then hands browsers turns:<domain>:443.
+  # 5349 must stay closed in your firewall: only Caddy on 127.0.0.1 talks to it.
+  domain: __WC_TURN_HOST__
+  tls_port: 5349
+  external_tls: true
+  udp_port: 3478
+room:
+  # LiveKit closes an empty room after departure_timeout. That pauses the webinar (src/live.ts), it does not end it,
+  # but a host alone in the room who reloads should not even see that: 300 s instead of the default 20 s.
+  departure_timeout: 300
+webhook:
+  api_key: __LIVEKIT_API_KEY__
+  urls:
+    - http://127.0.0.1:3150/livekit/webhook
+# Egress (recordings) talks to LiveKit through Redis (compose service redis, bound to 127.0.0.1).
+redis:
+  address: 127.0.0.1:6379
+logging:
+  level: info

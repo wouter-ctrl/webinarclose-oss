@@ -1,0 +1,37 @@
+{
+  "name": "webinarclose",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "tsx --env-file=.env src/server.ts",
+    "start": "tsx --env-file=.env src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "migrate": "tsx --env-file=.env scripts/migrate.ts",
+    "create-tenant": "tsx --env-file=.env scripts/create-tenant.ts",
+    "test": "vitest run",
+    "mcp": "tsx src/mcp/stdio.ts",
+    "test:slice2": "vitest run test/plans.test.ts test/billing.test.ts test/mcp.test.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.11",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "hono": "4.13.23",
+    "livekit-server-sdk": "2.20.1",
+    "postgres": "4.1.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.0",
+    "@electric-sql/pglite-socket": "0.3.0",
+    "@types/node": "22.20.7",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2",
+    "yaml": "2.9.1"
+  }
+}

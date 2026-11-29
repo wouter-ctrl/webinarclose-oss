@@ -1,0 +1,100 @@
+# Production stack on the media host. Started by scripts/activate.sh, never by hand without -p webinarclose.
+# Server-only state lives in WC_BASE (default /opt/webinarclose): .env (600), livekit.yaml (rendered), Caddyfile (copied), backups/.
+name: webinarclose
+
+# Docker's json-file log has no limit by default and fills the disk; keep at most 3 x 50 MB per container.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 50m
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16.16-alpine
+    restart: always
+    logging: *logging
+    environment:
+      POSTGRES_USER: webinarclose
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: webinarclose
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U webinarclose"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build: ..
+    image: webinarclose-api:${WC_RELEASE:?}
+    restart: always
+    logging: *logging
+    env_file: ${WC_BASE:-/opt/webinarclose}/.env
+    environment:
+      WC_DATABASE_URL: postgres://webinarclose:${POSTGRES_PASSWORD}@postgres:5432/webinarclose
+      HOST: 0.0.0.0
+      PORT: "3150"
+    ports:
+      - "127.0.0.1:3150:3150"
+    volumes:
+      - transcode:/tmp/wc-transcode # ffmpeg work dir: original + outputs of one recording at a time
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  livekit:
+    image: livekit/livekit-server:v1.13.11
+    restart: always
+    logging: *logging
+    # Host network: WebRTC needs the real ports, and webhooks reach the API on 127.0.0.1:3150.
+    network_mode: host
+    command: --config /etc/livekit.yaml
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?}: ${LIVEKIT_API_SECRET:?}"
+    volumes:
+      - ${WC_BASE:-/opt/webinarclose}/livekit.yaml:/etc/livekit.yaml:ro
+
+  # Recordings: LiveKit dispatches egress jobs through Redis; egress uploads the MP4 to the bucket (WC_S3_* on the API).
+  redis:
+    image: redis:8.2.3-alpine
+    restart: always
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
+
+  egress:
+    image: livekit/egress:v1.15.0
+    restart: always
+    network_mode: host
+    cap_add: [SYS_ADMIN] # Chrome sandbox for RoomComposite
+    environment:
+      EGRESS_CONFIG_FILE: /etc/egress.yaml
+    volumes:
+      - ${WC_BASE:-/opt/webinarclose}/egress.yaml:/etc/egress.yaml:ro # rendered by activate.sh (600), holds the API secret
+    depends_on: [redis, livekit]
+    # One 1080p30 room composite needs about 3 to 4 CPU cores (peaks 6) and 1.0 to 1.4 GB RAM (docs/replays.md): not on a 2 vCPU box;
+    # egress refuses new jobs when its cpu_cost budget is used up instead of degrading running ones.
+
+  caddy:
+    # Caddy 2.11.9 + caddy-l4 v0.1.3 (TURN over TLS on 443 by SNI), built from deploy/caddy/Dockerfile.
+    build: caddy
+    image: webinarclose-caddy:2.11.9-l4-0.1.3
+    restart: always
+    logging: *logging
+    network_mode: host
+    environment: # host names used in the Caddyfile
+      WC_API_HOST: ${WC_API_HOST:?}
+      WC_LK_HOST: ${WC_LK_HOST:?}
+      WC_TURN_HOST: ${WC_TURN_HOST:?}
+    volumes:
+      - ${WC_BASE:-/opt/webinarclose}/Caddyfile:/etc/caddy/Caddyfile:ro # copied per deploy; a stable path keeps Caddy (and LiveKit websockets) up
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  transcode:
+  pgdata:
+  caddy_data:
+  caddy_config:

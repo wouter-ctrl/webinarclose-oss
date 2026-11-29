@@ -1,0 +1,19 @@
+# External uptime check for webinarclose. Install on a machine OTHER than the live server:
+#   cp deploy/wc-uptime.service deploy/wc-uptime.timer /etc/systemd/system/
+#   cp deploy/wc-uptime.env.example /etc/webinarclose-uptime.env && chmod 600 /etc/webinarclose-uptime.env   # fill it in
+#   edit User and the two paths below, then: systemctl daemon-reload && systemctl enable --now wc-uptime.timer
+# WorkingDirectory = a checkout of the repo with node_modules installed (npm ci).
+[Unit]
+Description=webinarclose uptime check (alerts the owner)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=webinarclose
+WorkingDirectory=/opt/webinarclose-uptime
+EnvironmentFile=/etc/webinarclose-uptime.env
+Environment=WC_UPTIME_STATE=/var/lib/wc-uptime/state.json
+StateDirectory=wc-uptime
+ExecStart=/opt/webinarclose-uptime/node_modules/.bin/tsx scripts/uptime-check.ts
+TimeoutStartSec=50

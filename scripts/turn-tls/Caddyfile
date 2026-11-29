@@ -1,0 +1,27 @@
+# Local test of the production 443 layout (deploy/Caddyfile), inside a private network namespace.
+# "turn.wc.test" plays the TURN host (WC_TURN_HOST), "web.test" plays the API and LiveKit hosts.
+{
+	admin off
+	local_certs
+	skip_install_trust
+	servers :443 {
+		listener_wrappers {
+			layer4 {
+				@turn tls sni turn.wc.test
+				route @turn {
+					tls
+					proxy tcp/127.0.0.1:5349
+				}
+			}
+			tls
+		}
+	}
+}
+
+web.test {
+	respond "web ok" 200
+}
+
+turn.wc.test {
+	respond "not reached: layer4 takes this name" 200
+}

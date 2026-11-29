@@ -1,0 +1,74 @@
+# Dev stack. Everything binds to 127.0.0.1 only.
+name: webinarclose-dev
+
+services:
+  postgres:
+    image: postgres:16.16-alpine
+    environment:
+      POSTGRES_USER: webinarclose
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: webinarclose
+    ports:
+      - "127.0.0.1:5450:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U webinarclose"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  livekit:
+    image: livekit/livekit-server:v1.13.11
+    # Host network so the webhook can reach the API on 127.0.0.1:3150;
+    # livekit.yaml binds every listener to 127.0.0.1.
+    network_mode: host
+    command: --config /etc/livekit.yaml
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?}: ${LIVEKIT_API_SECRET:?}"
+    volumes:
+      - ${WC_DEV_LIVEKIT_CONFIG:-./livekit.yaml}:/etc/livekit.yaml:ro
+    depends_on: [redis]
+
+  # LiveKit talks to egress over Redis (required for recordings).
+  redis:
+    image: redis:8.2.3-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${WC_DEV_REDIS_PORT:-6390}:6379"
+
+  # S3-compatible bucket for recordings. MinIO no longer publishes images; RustFS is a drop-in (Apache-2.0).
+  # Credentials and bucket must match WC_S3_* in .env; CORS on so hls.js can fetch segments.
+  s3:
+    image: rustfs/rustfs:1.0.5
+    command: ["/data"]
+    environment:
+      RUSTFS_ACCESS_KEY: ${WC_S3_KEY:-wcdevkey}
+      RUSTFS_SECRET_KEY: ${WC_S3_SECRET:-wcdevsecret-change-me}
+      RUSTFS_CORS_ALLOWED_ORIGINS: "*"
+    ports:
+      - "127.0.0.1:${WC_DEV_S3_PORT:-9050}:9000"
+    volumes:
+      - s3data:/data
+
+  # Records rooms (RoomComposite: headless Chrome + GStreamer) and uploads the MP4 to the bucket itself.
+  egress:
+    image: livekit/egress:v1.15.0
+    network_mode: host # reaches LiveKit, Redis and the bucket on 127.0.0.1
+    cap_add: [SYS_ADMIN] # Chrome sandbox
+    environment:
+      EGRESS_CONFIG_BODY: |
+        api_key: ${LIVEKIT_API_KEY:?}
+        api_secret: ${LIVEKIT_API_SECRET:?}
+        ws_url: ws://127.0.0.1:${WC_DEV_LIVEKIT_PORT:-7880}
+        insecure: true
+        redis:
+          address: 127.0.0.1:${WC_DEV_REDIS_PORT:-6390}
+        template_port: ${WC_DEV_EGRESS_TEMPLATE_PORT:-7980}
+        health_port: ${WC_DEV_EGRESS_HEALTH_PORT:-7981}
+        log_level: ${WC_DEV_EGRESS_LOG_LEVEL:-info}
+    depends_on: [redis, livekit]
+
+volumes:
+  pgdata:
+  s3data:

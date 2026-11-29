@@ -1,0 +1,2671 @@
+openapi: 3.1.0
+info:
+  title: Webinarclose API
+  version: 0.4.0
+  description: |
+    API-first webinar service on LiveKit. Every /v1 call only sees the account that owns
+    the API key. LiveKit room name = `{tenant_id}:{webinar_id}`.
+
+    Billing gate: a tenant whose billing_status is canceled, refunded or unpaid (or past_due for more
+    than 7 days) keeps read access (every GET, so data can be exported) and /v1/billing/*, but every other
+    write answers 402 `billing_inactive`. These writes still pass the gate: the GDPR erasures
+    (DELETE /v1/registrations/{id}, POST /v1/contacts/erase, DELETE /v1/webinars/{id}, DELETE /v1/tenant),
+    revoking a key (DELETE /v1/keys/{id}) and ending a webinar (POST /v1/webinars/{id}/end). Its public pages
+    and public API answer 410 and no mail goes to registrants; account mails (login link, welcome) still go.
+
+    Key modes: a credential never mints a stronger one. POST /v1/keys creates a key of the caller's mode
+    by default, and only a live key can create or revoke a live key (403 `live_key_required`). An OAuth access
+    token (1 hour, ends with its connection) cannot call POST /v1/keys or POST /v1/webhooks at all (403
+    `oauth_not_allowed`): what they create would outlive the connection.
+
+    Idempotency-Key: a replay is only for the same caller (the same API key, or the host app session with the
+    same mode) with the same method, path and body; anyone else gets 409 `idempotency_conflict`. Stored for
+    24 hours: 2xx answers and 4xx answers that do not depend on the moment. Not stored, so a retry with the same
+    key runs again: 5xx, 402, 408, 409, 423, 425 and 429, and dry runs. Credentials are never stored: a replay of
+    POST /v1/keys, POST /v1/webhooks or POST /v1/webinars/{id}/join answers `api_key`, `secret` or `token` as
+    null and lists them in `redacted_on_replay`. A dry run answers those fields as `dry_run_placeholder`.
+
+    Data protection: the tenant (you) is the controller of attendee data, Webinarclose is the processor.
+    Erase one registration (DELETE /v1/registrations/{id}), one person across all webinars
+    (POST /v1/contacts/erase), a webinar (DELETE /v1/webinars/{id}) or the whole account (DELETE /v1/tenant);
+    export one registration or everything (GET /v1/tenant/export).
+
+    Retention: LiveKit webhook events are deleted after 90 days; participant names and identities in
+    their payloads are removed after 7 days. Live events (chat, joins, CTA clicks, polls) are deleted after
+    90 days, the audit log after 365 days, Idempotency-Key answers after 24 hours, webhook deliveries after
+    30 days, OAuth codes and access tokens once expired, and OAuth clients after 30 days without use and
+    without a live grant. An account marked for deletion is erased 30 days after the
+    request. While it waits, every /v1 call except GET /v1/tenant/export, DELETE /v1/tenant and
+    DELETE /v1/keys/{id} (so a leaked key can still be revoked) answers 410 `tenant_deleted`, and its
+    public pages answer 404.
+  license:
+    name: AGPL-3.0-only
+    identifier: AGPL-3.0-only
+servers:
+  - url: http://127.0.0.1:3150
+security:
+  - apiKey: []
+
+paths:
+  /v1/webinars:
+    post:
+      operationId: create_webinar
+      summary: Create a webinar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebinarCreate' }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Webinar' } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+    get:
+      operationId: list_webinars
+      summary: List webinars, newest start first, with filters and cursor paging
+      description: |
+        Without parameters: the newest 100 by starts_at (as before). `next_cursor` is null on the last page; pass it as
+        `cursor` (with the same filters) for the next one. Unknown query parameters are a 400.
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [scheduled, live, ended] } }
+        - { name: from, in: query, description: 'starts_at at or after (ISO 8601 with offset)', schema: { type: string, format: date-time } }
+        - { name: to, in: query, description: 'starts_at before (ISO 8601 with offset)', schema: { type: string, format: date-time } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
+        - { name: cursor, in: query, schema: { type: string }, description: next_cursor of the previous page }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, next_cursor]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Webinar' } }
+                  next_cursor: { type: [string, 'null'] }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/webinars/{id}:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: get_webinar
+      summary: Get a webinar
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Webinar' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      operationId: update_webinar
+      summary: Change webinar settings
+      description: |
+        Change the title, start, duration or viewer limit, turn Webinarclose mails (confirmation and reminders) off or on
+        for this webinar (mails already queued are skipped while off), and choose how public registrants get their link.
+        Give at least one field; fields you leave out keep their value. A new `starts_at` moves the reminders that have not
+        gone out yet. `link_delivery` email_only together with mails off is refused (400), because nobody would get a link.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                title: { type: string, minLength: 1, maxLength: 200 }
+                starts_at: { type: string, format: date-time }
+                duration_min: { type: integer, minimum: 1, maximum: 1440 }
+                max_viewers: { type: integer, minimum: 1, maximum: 100000, description: 'Capped by your plan and the server like on create, but only when you raise it: a value above the cap (for example after a plan downgrade) can be kept or lowered' }
+                emails_enabled: { type: boolean }
+                link_delivery: { type: string, enum: [instant, email_only] }
+                record: { type: boolean }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Webinar' } } } }
+        '400': { description: 'Invalid request body (`invalid_request`, strict like every body), or `max_viewers_too_high`: a raised max_viewers is above your plan or server cap (details.limit, details.plan, details.plans; same as on create)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: delete_webinar
+      summary: Delete a webinar and everything in it
+      description: Permanently deletes the webinar with its registrations, attendance, queued mails, funnel events, LiveKit events and recordings (rows and video files in the bucket). Cannot be undone. A live webinar is refused (409 `webinar_live`); end it first. A webinar with a recording that is being transcoded right now is refused (409 `processing`); try again in a few minutes.
+      responses:
+        '200': { description: Deleted, content: { application/json: { schema: { $ref: '#/components/schemas/Deleted' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`webinar_live`: the webinar is live, end it first. `processing`: one of its recordings is being transcoded right now, try again in a few minutes', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+        '502': { description: '`storage_error`: the recording files could not be deleted; nothing was deleted, try again', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/webinars/{id}/registrations:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: register_attendee
+      summary: Register an attendee (idempotent per email)
+      description: A new registration queues a confirmation mail now and reminders 24 h and 1 h before the start and at the start (reminders already in the past are not queued).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegistrationCreate' }
+      responses:
+        '201': { description: Registered, content: { application/json: { schema: { $ref: '#/components/schemas/Registration' } } } }
+        '200': { description: Already registered; name updated, content: { application/json: { schema: { $ref: '#/components/schemas/Registration' } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { description: '`tenant_daily_cap`: this tenant reached its plan cap of new API registrations in 24 h (starter 2,000, pro 10,000, business 30,000; manual tenants business). Re-registering a known email still works. Retry-After in seconds.', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    get:
+      operationId: list_registrants
+      summary: List registrations, oldest first, with filters and cursor paging
+      description: |
+        Without `limit` and `cursor`: every registration (as before) and `next_cursor` null. With `limit` (max 5000):
+        one page; pass `next_cursor` as `cursor` (same filters) for the next. A cursor without limit pages by 5000.
+        Unknown query parameters are a 400. `join_token` and `unsub_token` (they let whoever holds them join or
+        unsubscribe as the person) are only in the answer for write and admin scope; a read key gets neither.
+      parameters:
+        - { name: q, in: query, description: Substring of email or name, case-insensitive, schema: { type: string, maxLength: 200 } }
+        - { name: attended, in: query, description: true = joined the live room at least once, schema: { type: string, enum: ['true', 'false'] } }
+        - { name: source, in: query, schema: { type: string, enum: [api, public] } }
+        - { name: utm_source, in: query, schema: { type: string, maxLength: 200 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 5000 } }
+        - { name: cursor, in: query, schema: { type: string }, description: next_cursor of the previous page }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, next_cursor]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Registration' } }
+                  next_cursor: { type: [string, 'null'] }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/webinars/{id}/join:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: joinWebinar
+      summary: Get a LiveKit URL and access token
+      description: |
+        Host tokens may publish audio/video. Viewer tokens are subscribe-only plus data (chat)
+        and need the `join_token` of a registration for this webinar. Viewers get `409 webinar_full`
+        when `max_viewers` viewers are already connected (a viewer already inside may rejoin), and
+        `409 server_full` when the server is at its viewer limit over all webinars.
+        A webinar stays joinable for the host while `paused_at` is set (see Webinar.paused_at).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [role]
+                  properties:
+                    role: { const: host }
+                    name: { type: string, minLength: 1, maxLength: 200 }
+                - type: object
+                  additionalProperties: false
+                  required: [role, join_token]
+                  properties:
+                    role: { const: viewer }
+                    join_token: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Token issued (valid 6 hours)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [livekit_url, token, room, identity, role]
+                properties:
+                  livekit_url: { type: string, examples: ['ws://127.0.0.1:7880'] }
+                  token: { type: [string, 'null'], description: 'LiveKit access token (JWT); null on an Idempotency-Key replay, dry_run_placeholder in a dry run' }
+                  room: { type: string, examples: ['{tenant_id}:{webinar_id}'] }
+                  identity: { type: string, description: '`host:<uuid>` or `viewer:<registration_id>`' }
+                  role: { type: string, enum: [host, viewer] }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { description: Webinar or registration not found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: '`webinar_ended` or `webinar_full`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/webinars/{id}/end:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: end_webinar
+      summary: End the webinar (deletes the LiveKit room, closes open attendance)
+      description: The only way to end a webinar at once. If the room closes by itself (host gone, LiveKit restart) the webinar pauses instead and ends after 30 minutes without a host. Passes the billing gate (ending frees the room and charges nothing).
+      responses:
+        '200': { description: Ended, content: { application/json: { schema: { $ref: '#/components/schemas/Webinar' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+
+  /v1/webinars/{id}/report:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: get_report
+      summary: Attendance per registration
+      description: Seconds watched sum all sessions; a session still open counts up to now.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [webinar_id, registered, attended, attendees]
+                properties:
+                  webinar_id: { type: string, format: uuid }
+                  registered: { type: integer }
+                  attended: { type: integer }
+                  attendees:
+                    type: array
+                    items:
+                      type: object
+                      required: [registration_id, email, name, seconds_watched, sessions, first_join, last_leave]
+                      properties:
+                        registration_id: { type: string, format: uuid }
+                        email: { type: string, format: email }
+                        name: { type: string }
+                        seconds_watched: { type: integer }
+                        sessions: { type: integer }
+                        first_join: { type: [string, 'null'], format: date-time }
+                        last_leave: { type: [string, 'null'], format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/webinars/{id}/funnel:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: get_funnel
+      summary: Funnel counts, conversion per step, breakdown by utm_source and ref
+      description: |
+        Steps: page_view (every logged view of the hosted page or embed, max 30 per address per webinar per 10 min) -> registered -> joined (connected to the live room)
+        -> watched_50 (watched at least half of duration_min, summed over sessions) -> cta_click. Steps after page_view count people (distinct registrations).
+        Conversion is rounded to 3 decimals, null when the step before is 0. A ref that is a registrant's ref_code carries referred_by.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [webinar_id, steps, replay_steps, replay_anonymous_views, by_utm_source, by_ref]
+                properties:
+                  webinar_id: { type: string, format: uuid }
+                  replay_steps:
+                    type: array
+                    description: 'replay_view (registrants who pressed play) -> replay_watched_25/50/75/100 (share of the recording actually played) -> replay_cta_click. The first conversion is from registered.'
+                    items:
+                      type: object
+                      properties:
+                        step: { type: string, enum: [replay_view, replay_watched_25, replay_watched_50, replay_watched_75, replay_watched_100, replay_cta_click] }
+                        count: { type: integer }
+                        conversion_from_previous: { type: ['number', 'null'] }
+                  replay_anonymous_views: { type: integer, description: 'Plays on an ungated replay without a registration' }
+                  steps:
+                    type: array
+                    items:
+                      type: object
+                      required: [step, count, conversion_from_previous, conversion_from_views]
+                      properties:
+                        step: { type: string, enum: [page_view, registered, joined, watched_50, cta_click] }
+                        count: { type: integer }
+                        conversion_from_previous: { type: ['number', 'null'] }
+                        conversion_from_views: { type: ['number', 'null'] }
+                  by_utm_source: { type: array, items: { $ref: '#/components/schemas/FunnelRow' } }
+                  by_ref: { type: array, items: { $ref: '#/components/schemas/FunnelRow' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/registrations/{id}/timeline:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      operationId: getRegistrationTimeline
+      summary: One registrant's journey
+      description: 'Registration (answers, utm, ref, own ref_code), seconds watched, referrals (registrations with ref = this ref_code) and every funnel event in order: registered, calendar, joined, left (data.seconds), watched (data.pct 25/50/75/100), cta_click (data.cta).'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [registration, seconds_watched, referrals, events]
+                properties:
+                  registration: { type: object }
+                  seconds_watched: { type: integer }
+                  referrals: { type: integer }
+                  events:
+                    type: array
+                    items:
+                      type: object
+                      required: [type, data, created_at]
+                      properties:
+                        type: { type: string, enum: [registered, joined, left, watched, cta_click, calendar] }
+                        data: { type: object }
+                        created_at: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/registrations/{id}:
+    parameters: [{ $ref: '#/components/parameters/RegistrationId' }]
+    delete:
+      operationId: delete_registration
+      summary: Delete one registration (GDPR erasure)
+      description: Permanently deletes the registration with its attendance, queued and sent mail records and funnel events, and removes the viewer's name and identity from stored LiveKit event payloads. Cannot be undone. Referral counts of others that came in through this registrant's ref_code drop.
+      responses:
+        '200': { description: Deleted, content: { application/json: { schema: { $ref: '#/components/schemas/Deleted' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+
+  /v1/registrations/{id}/export:
+    parameters: [{ $ref: '#/components/parameters/RegistrationId' }]
+    get:
+      operationId: exportRegistration
+      summary: Everything stored about one registration (GDPR access request)
+      description: Sent with `Cache-Control no-store`. Leaves out the registration's `join_token` and `unsub_token` (they let whoever holds them join or unsubscribe as this person).
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/RegistrationExport' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+
+  /v1/contacts/erase:
+    post:
+      operationId: erase_contact
+      summary: Erase one person (by email) across all your webinars
+      description: Deletes every registration with this email (case-insensitive) in your account, with their attendance, mail records and funnel events, and scrubs their LiveKit event payloads. Answers the counts of what was removed. Idempotent; nothing matching answers 200 with zeros.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email: { type: string, format: email, maxLength: 320 }
+      responses:
+        '200': { description: Erased, content: { application/json: { schema: { $ref: '#/components/schemas/ContactErasure' } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+
+  /v1/tenant:
+    get:
+      operationId: get_account
+      summary: Account summary (plan, billing, badge, assistant name, embed settings, caps, the calling key)
+      description: '`key` is the credential of this call: its id (null for a host app session), scope (read, write or admin), mode and actor (key, session, oauth).'
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Account' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    delete:
+      operationId: deleteTenant
+      summary: Delete your account (erased 30 days later)
+      description: |
+        Marks the account for deletion. Pending mails are skipped at once, the public pages go offline and every /v1 call
+        except GET /v1/tenant/export and this one answers 410 `tenant_deleted`. All data is erased after `erase_after`
+        (30 days). This does not cancel a paid subscription: cancel it separately. Refused while a webinar is live.
+        A repeat call answers the original timestamps. Undo only through support.
+        Needs a live key (`wc_live_...`); a test key answers 403 `live_key_required`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [confirm]
+              properties:
+                confirm: { const: DELETE }
+      responses:
+        '202': { description: Marked for deletion, content: { application/json: { schema: { $ref: '#/components/schemas/TenantDeletion' } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: '`live_key_required`: called with a test key; use a live key (wc_live_...)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { $ref: '#/components/responses/WebinarLive' }
+    patch:
+      operationId: update_account
+      summary: Change account settings (badge, assistant name, allowed origins). Admin scope.
+      description: |
+        Give at least one field. The badge is always on for starter and for tenants without a paid plan. Pro, business and scale
+        can set `hide_badge` to true; on starter that returns 403 `plan_required`. `assistant_name` labels AI messages in
+        the live chat (null resets it to "Assistant"). `allowed_origins` replaces the list like PUT /v1/embed.
+        Answers `hide_badge` and `badge`, plus each other field you sent with its new value.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                hide_badge: { type: boolean }
+                assistant_name: { type: [string, 'null'], minLength: 1, maxLength: 40 }
+                allowed_origins: { type: array, maxItems: 20, items: { type: string, examples: ['https://www.example.com'] } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hide_badge, badge]
+                properties:
+                  hide_badge: { type: boolean }
+                  badge: { type: boolean, description: Whether the badge is shown on pages and mails now }
+                  assistant_name: { type: [string, 'null'] }
+                  allowed_origins: { type: array, items: { type: string } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '403': { description: '`plan_required`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/tenant/export:
+    get:
+      operationId: exportTenant
+      summary: Download all data of your account as one JSON file
+      description: |
+        Streamed (`Content-Disposition: attachment`, `Cache-Control: no-store`). Also works while the account waits for
+        deletion. Not included: API key hashes, the sealed first key, checkout hashes and the registrations'
+        `join_token` and `unsub_token`.
+        Not a single snapshot: each table is read in pages while the file streams, so rows written during the download
+        may be missing or included, and rows in different sections can be from slightly different moments.
+        The last key is always `"complete": true`. A file without it is truncated: an error after the first byte (or a
+        dropped connection) ends the stream early and the JSON is then incomplete.
+        One export per account at a time: a second request while one is running answers 429 `export_in_progress`.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/TenantExport' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { description: '`export_in_progress`: an export of this account is already running; retry when it has finished', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /livekit/webhook:
+    post:
+      operationId: livekitWebhook
+      summary: LiveKit server webhook (not for API clients)
+      description: |
+        Verified with the LiveKit API secret (JWT in `Authorization` with a sha256 claim of the body).
+        Handles room_started (status live), room_finished (status ended), participant_joined/left
+        (attendance). Retries with the same event id are ignored.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/webhook+json:
+            schema: { type: object }
+      responses:
+        '200': { description: Accepted or ignored }
+        '401': { description: Signature invalid, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/keys:
+    get:
+      operationId: list_keys
+      summary: List the API keys of your tenant
+      description: Never the key itself, only its prefix and last 4 characters. Active keys first, newest first.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/ScopedApiKey' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      operationId: create_key
+      summary: Create an API key
+      description: The plaintext key is in this response only. Only its sha256 hash is stored (an Idempotency-Key replay answers api_key null). OAuth access tokens cannot call this (403 `oauth_not_allowed`). The mode defaults to the mode of the calling key (a host app session started with a key has that key's mode; one started by mail link or checkout counts as live). Only a live key can create a live key. The scope follows the same rule, it defaults to the caller's scope (a host app session is admin) and a key never creates a key above its own scope (403 `insufficient_scope`). Needs scope admin. Accepts ?dry_run=true and Idempotency-Key like every write.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                label: { type: string, minLength: 1, maxLength: 100, description: 'Your name for the key, e.g. "Zapier"' }
+                mode: { type: string, enum: [live, test], description: "Default: the caller's mode. live needs a live caller." }
+                scope: { type: string, enum: [read, write, admin], description: "read: only GET. write: also every change except admin routes. admin: also keys, webhooks, account settings, billing, follow-up approval. Default: the caller's scope, never above it." }
+      responses:
+        '201':
+          description: Created; api_key is shown once
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/ScopedApiKey' }
+                  - type: object
+                    required: [api_key]
+                    properties:
+                      api_key: { type: [string, 'null'], examples: [wc_live_...], description: 'null on an Idempotency-Key replay; dry_run_placeholder in a dry run' }
+                      note: { type: string }
+                      redacted_on_replay: { type: array, items: { type: string }, description: 'Only on a replay: the fields that were not stored' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '403': { description: '`live_key_required`: a test key asked for a live key ("Only a live key can create a live key"). `insufficient_scope`: the caller is not admin, or asked for a scope above its own (details.required). `oauth_not_allowed`: called with an OAuth access token', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+
+  /v1/keys/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    delete:
+      operationId: revoke_key
+      summary: Revoke an API key
+      description: The key stops working at once. Revoking an already revoked key is a no-op and keeps the first revoked_at. You can revoke the key that makes this call. A test key can revoke only test keys. Revoking only lowers privilege, so it passes the billing gate (no 402) and the deletion freeze (no 410). Needs scope admin.
+      responses:
+        '200': { description: The revoked key, content: { application/json: { schema: { $ref: '#/components/schemas/ScopedApiKey' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: '`live_key_required`: a test key tried to revoke a live key. `insufficient_scope`: the caller is not admin', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/billing:
+    get:
+      operationId: getBilling
+      summary: Plan, billing status and whether the 14-day money back still applies
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [plan, billing_status, paid_at, refunded_at, refundable_until, refund]
+                properties:
+                  plan: { type: [string, 'null'], enum: [starter, pro, business, null] }
+                  billing_status: { type: string, enum: [manual, active, refunded, canceled] }
+                  paid_at: { type: [string, 'null'], format: date-time }
+                  refunded_at: { type: [string, 'null'], format: date-time }
+                  refundable_until: { type: [string, 'null'], format: date-time, description: paid_at + 14 days }
+                  refund: { type: string, enum: [eligible, window_expired, not_active, not_stripe_tenant] }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/billing/portal:
+    post:
+      operationId: get_billing_portal_link
+      summary: Stripe Billing Portal session (update card, change plan, cancel)
+      description: |
+        No body. Returns a short-lived Stripe Billing Portal URL for the tenant's Stripe customer; send the
+        user there. Plan and status changes come back through the Stripe webhook. Open for gated tenants too,
+        so a failed payment can be fixed.
+      responses:
+        '201':
+          description: Redirect the user to portal_url
+          content: { application/json: { schema: { type: object, required: [portal_url], properties: { portal_url: { type: string, format: uri } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { description: '`not_stripe_tenant`: this tenant is not billed through Stripe', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '502': { description: Stripe call failed, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { $ref: '#/components/responses/BillingOff' }
+
+  /v1/billing/refund:
+    post:
+      operationId: refund
+      summary: 14-day money back
+      description: |
+        Within 14 days of the first payment: refunds the charges, cancels the subscription and
+        revokes every API key of the account (including the one making this call).
+      responses:
+        '200':
+          description: Refunded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, refunded_cents, currency, api_keys]
+                properties:
+                  status: { type: string, enum: [refunded] }
+                  refunded_cents: { type: integer }
+                  currency: { type: string, enum: [eur] }
+                  api_keys: { type: string, enum: [revoked] }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { description: '`window_expired`, `not_active`, `not_stripe_tenant` or `refund_needs_review` (nothing refunded)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '502': { description: Stripe call failed, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { $ref: '#/components/responses/BillingOff' }
+
+  /billing/checkout:
+    post:
+      operationId: createCheckout
+      summary: Start a Stripe Checkout for a plan (EUR 5 starter, 15 pro, 39 business, 79 scale per month)
+      description: |
+        Two ways in. JSON (for API clients) answers 201 with `checkout_url`; its body is not strict, unknown
+        fields are ignored. A plain HTML form post (`application/x-www-form-urlencoded`, what a plan button on a pricing page
+        sends) must contain exactly one `plan` and nothing else: a repeated `plan`, an `email`
+        or any other field is a 400. The form path answers 303 to Stripe Checkout, and on an error a small HTML
+        page (English and Dutch) with the same status instead of JSON.
+        Any other content type, including `multipart/form-data`, is read as JSON. Bodies over 64 KB get 413.
+        At most 10 checkouts per address per 10 minutes, JSON and form posts together (429 `rate_limited`, Retry-After).
+        Promotion codes (coupons) are entered on the Stripe Checkout page in both cases.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plan]
+              properties:
+                plan: { type: string, enum: [starter, pro, business] }
+                email: { type: string, format: email, description: Prefills the email on the Stripe Checkout page }
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [plan]
+              additionalProperties: false
+              properties:
+                plan: { type: string, enum: [starter, pro, business], description: Exactly once; a repeated key is a 400 }
+      responses:
+        '201':
+          description: JSON request; redirect the buyer to checkout_url
+          content: { application/json: { schema: { type: object, required: [checkout_url], properties: { checkout_url: { type: string, format: uri } } } } }
+        '303':
+          description: Form request (plain HTML form post); the browser is redirected to Stripe Checkout
+          headers:
+            Location:
+              description: The Stripe Checkout URL
+              schema: { type: string, format: uri }
+        '400':
+          description: Invalid request body (`invalid_request`). JSON requests get the JSON error; form posts get an HTML page.
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Error' } }
+            text/html: { schema: { type: string } }
+        '429':
+          description: '`rate_limited`: too many checkouts from this address (Retry-After in seconds). Form posts get an HTML page.'
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Error' } }
+            text/html: { schema: { type: string } }
+        '413': { description: '`payload_too_large`: the body is larger than 64 KB', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '500':
+          description: Stripe could not create the session (`internal_error`). Form posts get an HTML page.
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Error' } }
+            text/html: { schema: { type: string } }
+        '503':
+          description: '`billing_not_configured`: this install runs without Stripe. Form posts get an HTML page.'
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Error' } }
+            text/html: { schema: { type: string } }
+
+  /billing/claim:
+    get:
+      operationId: claimKey
+      summary: Checkout success page; shows the new account's API key exactly once
+      description: |
+        Stripe sends the buyer here after paying. Browsers (an Accept header with text/html) get an HTML page: the key with
+        a copy button, a ready MCP snippet for this server's /mcp with the key as Bearer token, and a button
+        to the dashboard at /app. The visit also starts a host app session (cookie), unless the browser is already logged
+        in. While the payment webhook has not arrived the page says so and reloads itself for about 2 minutes. Any other
+        Accept (curl's */*, application/json, none) gets the JSON below; the status codes are the same either way. A welcome mail with a login link (never the key) is queued when the tenant is provisioned.
+      security: []
+      parameters:
+        - { name: session_id, in: query, required: true, schema: { type: string, pattern: '^cs_' } }
+      responses:
+        '200':
+          description: The key; shown once, only its hash is stored
+          content:
+            text/html: { schema: { type: string } }
+            application/json:
+              schema:
+                type: object
+                required: [tenant_id, plan, api_key]
+                properties:
+                  tenant_id: { type: string, format: uuid }
+                  plan: { type: string, enum: [starter, pro, business] }
+                  api_key: { type: string, examples: [wc_live_...] }
+                  note: { type: string }
+        '400': { description: '`invalid_request`: session_id missing or malformed', content: { text/html: { schema: { type: string } }, application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: '`not_ready`: the payment webhook has not arrived yet, retry (the HTML page reloads itself)', content: { text/html: { schema: { type: string } }, application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '410': { description: '`already_claimed` or `claim_expired` (7 days)', content: { text/html: { schema: { type: string } }, application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /stripe/webhook:
+    post:
+      operationId: stripeWebhook
+      summary: Stripe webhook (not for API clients)
+      description: |
+        Verified with the endpoint secret (`Stripe-Signature`, 5 minute tolerance). checkout.session.completed
+        for a paid (or 100% discounted, no_payment_required) EUR subscription whose single line item is the
+        plan's configured price id creates an account plus an API key (wc_test_ with a sk_test_ Stripe key, else wc_live_);
+        the line items are read from Stripe, a failure there answers 502 so Stripe retries.
+        customer.subscription.deleted marks the account canceled; its keys keep working read-only (writes 402), so it can export.
+        customer.subscription.updated applies the status (active, trialing, past_due, unpaid, canceled; paused counts as unpaid) and the plan
+        (by price id; an unknown price sets starter and is logged as billing_unknown_price); invoice.payment_failed sets past_due (7 day grace from the first failure); invoice.paid sets
+        past_due or unpaid back to active. Lifecycle events older than the last one applied are ignored, and refunded
+        or canceled accounts are never revived. Retries are ignored.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Accepted or ignored }
+        '401': { description: Signature invalid, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '502': { description: Could not read the checkout line items from Stripe; Stripe retries, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { $ref: '#/components/responses/BillingOff' }
+
+  /resend/webhook:
+    post:
+      operationId: resendWebhook
+      summary: Resend webhook for bounces and complaints (not for API clients)
+      description: |
+        Svix signature (`svix-id`, `svix-timestamp`, `svix-signature`) with RESEND_WEBHOOK_SECRET, over the raw body,
+        5 minute tolerance. email.bounced (hard; bounce.type Transient or Undetermined is ignored) suppresses the address
+        for every tenant. email.complained suppresses it for the tenant that sent that mail (by Resend email id), or
+        globally when the mail is unknown. The outbox skips suppressed addresses (status skipped, last_error suppressed).
+        Other event types are ignored. Retries (same svix-id) are ignored.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Accepted or ignored }
+        '400': { description: Body is not JSON, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { description: Signature invalid, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: '`webhook_not_configured`: RESEND_WEBHOOK_SECRET is not set', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/webinars/{id}/page:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: get_page
+      summary: The stored page and the values the hosted page uses for unset fields
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/PageView' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      operationId: update_page
+      summary: Edit the hosted registration page (/w/{slug}). Fields merge; null removes one.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PagePatch' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [webinar_id, slug, page, page_url]
+                properties:
+                  webinar_id: { type: string, format: uuid }
+                  slug: { type: string }
+                  page: { $ref: '#/components/schemas/Page' }
+                  page_url: { type: string, format: uri }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`slug_taken`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/embed:
+    get:
+      operationId: getEmbedSettings
+      summary: Publishable key and allowed origins for client-site embeds
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/EmbedSettings' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    put:
+      operationId: setEmbedSettings
+      summary: Replace the allowed origins (exact match, e.g. https://www.example.com)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [allowed_origins]
+              additionalProperties: false
+              properties:
+                allowed_origins: { type: array, maxItems: 20, items: { type: string, examples: ['https://www.example.com'] } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/EmbedSettings' } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+
+  /public/v1/webinars/{id}:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: getPublicWebinar
+      summary: Public webinar info for a client-site form (publishable key, CORS by allowed origins)
+      security: [{ publishableKey: [] }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/PublicWebinar' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/Gone' }
+
+  /public/v1/webinars/{id}/registrations:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: createPublicRegistration
+      summary: Register from a client site (idempotent per email; stored name is never overwritten)
+      description: |
+        Rate limit: 5 attempts per IP (IPv6: per /64) per webinar per 10 minutes, and 3 already-registered emails per IP per webinar per hour (429 `rate_limited` with Retry-After).
+        Daily cap: at most WC_PUBLIC_REG_DAILY_CAP (default 5,000) public registrations per webinar per 24 h (429 `daily_cap`). Bodies over 64 KB get 413.
+        `website` is a honeypot: leave it empty. A filled one answers 202 and stores nothing.
+      security: [{ publishableKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, email]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                email: { type: string, format: email }
+                consent: { type: boolean, description: Ticked consent checkbox; stored as consent_at }
+                answers: { type: object, description: 'Custom fields by key (page.fields); 400 error.details.answers {key: required|invalid|unknown}. A repeat registration keeps the first answers' }
+                utm: { $ref: '#/components/schemas/Source/properties/utm' }
+                ref: { $ref: '#/components/schemas/Source/properties/ref' }
+                referrer: { $ref: '#/components/schemas/Source/properties/referrer' }
+                website: { type: string, description: Honeypot, must be empty }
+      responses:
+        '201': { description: 'New registration on a webinar with link_delivery instant; a confirmation mail with the link is queued', content: { application/json: { schema: { $ref: '#/components/schemas/PublicRegistration' } } } }
+        '202': { description: 'Body `{accepted: true}`. Either the email was already registered (the link is mailed again, at most once per 2 minutes and 3 times an hour per email, never returned here) or the honeypot was filled (nothing stored). The two are indistinguishable on purpose. Also every registration on a webinar with link_delivery email_only (new or known: the link only goes by mail). When the webinar sends no mails (emails_enabled false, or the registrant has notify false) a known email gets `{accepted: true, email_sent: false, message}` instead: show "you are already registered, use the link from your confirmation or contact the host".' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OriginNotAllowed' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '409': { description: '`webinar_ended`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '413': { description: '`payload_too_large`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: '`rate_limited` or `daily_cap`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /public/v1/registrations/{id}.ics:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid }, description: Registration id }]
+    get:
+      operationId: getRegistrationIcs
+      summary: Add-to-calendar file with the personal join link
+      security: []
+      responses:
+        '200': { description: iCalendar event, content: { text/calendar: { schema: { type: string } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/Gone' }
+
+  # Marker regions (PLAN.md section 7): each work package adds its new paths only between its own markers.
+  # >>> wp1 paths
+  # Agent safety (all /v1 routes): scopes read < write < admin, 403 `insufficient_scope` with details.required.
+  # Every write takes ?dry_run=true (the real handler runs in a rolled-back transaction; a 2xx answer becomes
+  # 200 DryRunResult, 4xx answers come back unchanged; /v1/billing writes answer 400 `dry_run_unsupported`) and an
+  # Idempotency-Key header (24 h replay with header Idempotent-Replayed: true, same caller only; 409
+  # `idempotency_conflict` for another caller or body, 409 `idempotency_in_progress` while the first call runs;
+  # stored: 2xx and deterministic 4xx, never 5xx, 402, 408, 409, 423, 425, 429 or dry runs; credentials never).
+  # Every write, refusal and replay is written to the audit log below.
+  /v1/audit:
+    get:
+      operationId: get_audit_log
+      summary: Audit log of every API write, newest first
+      description: |
+        One entry per /v1 write (REST, MCP, host app), including refused calls, dry runs and idempotent replays,
+        and one per OAuth event (`event`): consent given (oauth_grant), first token for a code (oauth_token), a reused
+        code or refresh token that revoked its grant (oauth_code_reuse, oauth_refresh_reuse) and a revocation by
+        the app (oauth_revoke). Routine token refreshes are not logged. The request body is never stored, only its
+        sha256 (args_hash). Needs scope read.
+      parameters:
+        - { name: cursor, in: query, schema: { type: string, pattern: '^[1-9][0-9]{0,17}$' }, description: next_cursor of the previous page }
+        - { name: key_id, in: query, schema: { type: string, format: uuid }, description: Only calls made with this API key }
+        - { name: tool, in: query, schema: { type: string, pattern: '^[a-z_]{3,40}$' }, description: 'Only calls made by this MCP tool, e.g. create_webinar' }
+        - { name: since, in: query, schema: { type: string, format: date-time }, description: Only entries at or after this time }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, next_cursor]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } }
+                  next_cursor: { type: [string, 'null'], description: 'Pass as cursor for the next page; null on the last page' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  # <<< wp1 paths
+  # >>> wpb paths
+  /v1/webinars/{id}/registrations/import:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: import_registrants
+      summary: Register up to 500 people at once, with a result per row
+      description: |
+        Each row has the fields of POST /v1/webinars/{id}/registrations and is checked on its own: a bad row is reported
+        (status invalid) and the others go through. `on_duplicate` skip (default) leaves an existing registration as it
+        is; update replaces the name, sets notify when given and merges answers. New rows count against the daily cap of
+        API registrations; rows over it get status capped. Mails go only to created registrations (unless mails are off
+        for the webinar or notify is false). Body limit 1 MB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [rows]
+              properties:
+                rows: { type: array, minItems: 1, maxItems: 500, items: { $ref: '#/components/schemas/RegistrationCreate' } }
+                on_duplicate: { type: string, enum: [skip, update], default: skip }
+      responses:
+        '200': { description: Per-row results, content: { application/json: { schema: { $ref: '#/components/schemas/RegistrationImport' } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { description: '`payload_too_large`: body above 1 MB', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/webinars/{id}/registrations/export:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: export_registrants
+      summary: All registrants with answers, source and minutes watched (JSON or CSV)
+      description: |
+        Oldest first, at most 5000 rows (JSON `truncated`, CSV header `Webinarclose-Truncated: true`). Never includes
+        join or unsubscribe tokens. CSV has the host app's columns (name, email, one per answer key, utm_source,
+        utm_medium, utm_campaign, registered_at, minutes_watched), UTF-8 with BOM, every cell quoted and a leading
+        = + - @ defused with a quote mark. `Cache-Control: no-store`.
+      parameters:
+        - { name: format, in: query, schema: { type: string, enum: [json, csv], default: json } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/RegistrantExport' } }
+            text/csv: { schema: { type: string } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/health:
+    get:
+      operationId: get_health
+      summary: Health of what this account depends on (database, LiveKit, own mail outbox, own webhooks, own live webinars)
+      description: Always 200; read `ok`. A live webinar is ok when it is not paused and the host published video in the last 60 s.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Health' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  # <<< wpb paths
+  # >>> wp2 paths
+  /v1/webinars/{id}/live/events:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: watch_live
+      summary: Live events since a cursor, with an optional long poll
+      description: |
+        One stream of everything that happens around a webinar (table live_events): registration.created, webinar.live,
+        webinar.ended, viewer.joined, viewer.left, cta.clicked, chat.message, chat.hidden, message.pinned, offer.shown,
+        offer.hidden, poll.started, poll.answered, poll.ended, host.notice, followup.sent. Oldest first.
+        Pass the returned `cursor` as `after` on the next call. `wait` (seconds, 0-20) holds the request until the first
+        new event arrives or the time is up; an ended webinar answers at once. At most 10 waiting calls (wait > 0) per
+        account at a time (429 `rate_limited`, Retry-After 1); wait=0 is never refused.
+      parameters:
+        - { name: after, in: query, schema: { type: integer, minimum: 0, default: 0 }, description: Event id to continue after }
+        - { name: types, in: query, schema: { type: array, items: { $ref: '#/components/schemas/LiveEventType' } }, style: form, explode: true, description: 'Only these types; repeat the parameter or comma separate' }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - { name: wait, in: query, schema: { type: integer, minimum: 0, maximum: 20, default: 0 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events, cursor, viewers_now, status]
+                properties:
+                  events: { type: array, items: { $ref: '#/components/schemas/LiveEvent' } }
+                  cursor: { type: integer, description: Id of the last event returned, or `after` when there was none }
+                  viewers_now: { type: integer, description: Viewers connected right now }
+                  status: { type: string, enum: [scheduled, live, ended] }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/webinars/{id}/live/stream:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: streamLiveEvents
+      summary: Live events as server-sent events (SSE)
+      description: |
+        Same events as GET /v1/webinars/{id}/live/events, pushed as `text/event-stream`. Each event frame has
+        `id` = event id, `event` = type and `data` = the event JSON. Resume with the `Last-Event-ID` header (browsers
+        do it by themselves) or `after`; without either the stream starts with new events only. A `viewers` frame
+        (`{viewers_now, status}`) comes at the start and every 10 s, a `: heartbeat` comment every 15 s. The stream ends
+        with a `close` frame (`{reason: ended | timeout, cursor}`) when the webinar ends or after 30 minutes; reconnect
+        with the cursor, or with reason `revoked` once the key is revoked or expired or the account is marked for deletion.
+        At most 10 open streams per account for API keys, and a separate 10 for host app sessions, so agents can never
+        lock the studio out (429 `rate_limited`). Agents use watch_live instead.
+      parameters:
+        - { name: after, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: types, in: query, schema: { type: array, items: { $ref: '#/components/schemas/LiveEventType' } }, style: form, explode: true }
+        - { name: Last-Event-ID, in: header, schema: { type: string } }
+      responses:
+        '200': { description: Event stream, content: { text/event-stream: { schema: { type: string } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { description: '`rate_limited`: 10 streams are already open for this account (API keys and host sessions counted apart)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/webinars/{id}/chat:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: get_chat_history
+      summary: Chat messages of a webinar
+      description: Oldest first. Hidden messages only with include_hidden=true. Page with after = next_cursor until it is null.
+      parameters:
+        - { name: after, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - { name: include_hidden, in: query, schema: { type: boolean, default: false } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, next_cursor]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/ChatMessage' } }
+                  next_cursor: { type: [integer, 'null'] }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/webinars/{id}/live/chat:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: post_chat
+      summary: Post in the live chat as the AI assistant or as the host
+      description: |
+        `as: assistant` (default) posts under tenants.assistant_name (default "Assistant"/"Assistent") and viewers see a
+        visible "AI assistant" badge; `as: host` posts with the host badge under the page's first host name (or the account
+        name). From an API key (an agent) `as: host` is always labelled as AI: the name becomes "<host> (AI assistant)"
+        ("(AI-assistent)" in Dutch) and the event data gets `via: assistant`; only the host app session posts as the plain
+        host (security review L1, EU AI Act art. 50 transparency). Stored, then relayed to the room (LiveKit data, topic
+        `chat`). Every live write answers 2xx once it is stored: `delivered: false` with a `warning` means LiveKit did not
+        take it; do not retry (that would post it twice), viewers get it on their next GET /live/state. Live writes are
+        limited to 30 per 10 s per key (429 `rate_limited` with Retry-After).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 500 }
+                as: { type: string, enum: [assistant, host], default: assistant }
+      responses:
+        '201': { description: Posted, content: { application/json: { schema: { allOf: [{ $ref: '#/components/schemas/ChatMessage' }, { $ref: '#/components/schemas/LiveDelivery' }] } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`not_live`: the webinar is not live', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/LiveRateLimited' }
+
+  /v1/webinars/{id}/live/offer:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: show_offer
+      summary: Show an offer banner (one of page.ctas) to every viewer
+      description: The banner button links to /c/{webinar_id}/{cta_key}?r={join token}, so clicks count as cta.clicked. Replaces a shown offer. An unknown cta_key is a 400 with details.known_cta_keys.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [cta_key]
+              properties:
+                cta_key: { type: string, pattern: '^[a-z0-9-]{1,32}$' }
+                headline: { type: string, minLength: 1, maxLength: 80, description: Line above the button; default the CTA label }
+      responses:
+        '201':
+          description: Shown
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event_id, offer, delivered]
+                properties:
+                  event_id: { type: integer }
+                  offer: { $ref: '#/components/schemas/LiveOffer' }
+                  delivered: { type: boolean, description: 'false: stored but LiveKit did not take it; do not retry (see warning)' }
+                  warning: { type: string }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`not_live`: the webinar is not live', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/LiveRateLimited' }
+    delete:
+      operationId: hide_offer
+      summary: Hide the offer banner
+      responses:
+        '200':
+          description: Hidden (also when none was shown)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event_id, offer, hidden_cta_key, delivered]
+                properties:
+                  event_id: { type: integer }
+                  offer: { type: 'null' }
+                  hidden_cta_key: { type: [string, 'null'] }
+                  delivered: { type: boolean, description: 'false: stored but LiveKit did not take it; do not retry (see warning)' }
+                  warning: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`not_live`: the webinar is not live', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/LiveRateLimited' }
+
+  /v1/webinars/{id}/live/pin:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    put:
+      operationId: pin_message
+      summary: Pin a chat message above the chat, or unpin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [event_id]
+              properties:
+                event_id: { type: [integer, 'null'], description: Id of a visible chat message of this webinar; null unpins }
+      responses:
+        '200':
+          description: Pinned or unpinned
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event_id, pinned, delivered]
+                properties:
+                  event_id: { type: integer }
+                  pinned:
+                    type: [object, 'null']
+                    properties: { event_id: { type: integer }, text: { type: string }, name: { type: string }, role: { type: string, enum: [viewer, host, assistant] } }
+                  delivered: { type: boolean, description: 'false: stored but LiveKit did not take it; do not retry (see warning)' }
+                  warning: { type: string }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`not_live`: the webinar is not live', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/LiveRateLimited' }
+
+  /v1/webinars/{id}/live/polls:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: start_poll
+      summary: Start a poll (one open poll per webinar)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [question, options]
+              properties:
+                question: { type: string, minLength: 1, maxLength: 200 }
+                options: { type: array, minItems: 2, maxItems: 6, uniqueItems: true, items: { type: string, minLength: 1, maxLength: 80 } }
+                multi: { type: boolean, default: false }
+      responses:
+        '201':
+          description: Started
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event_id, poll_id, question, options, multi, status, created_at, delivered]
+                properties:
+                  event_id: { type: integer }
+                  poll_id: { type: string, format: uuid }
+                  question: { type: string }
+                  options: { type: array, items: { type: string } }
+                  multi: { type: boolean }
+                  status: { const: open }
+                  created_at: { type: string, format: date-time }
+                  delivered: { type: boolean, description: 'false: stored but LiveKit did not take it; do not retry (see warning)' }
+                  warning: { type: string }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`not_live`, or `poll_open`: another poll is still open', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/LiveRateLimited' }
+
+  /v1/webinars/{id}/live/polls/{poll_id}/end:
+    parameters:
+      - { $ref: '#/components/parameters/WebinarId' }
+      - { name: poll_id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: end_poll
+      summary: Close a poll and return its results
+      description: |
+        total = people who answered; pct = share of them per option (whole percent; single choice sums to 100). The close
+        is atomic: only the call that closes the poll appends poll.ended and tells the room (event_id set, delivered
+        true or false); any later or concurrent call returns the same results with event_id null and no delivered field.
+        Results are counted after the close, so no answer is stored after them. Works after the webinar ended (ending
+        the webinar closes its open poll).
+      responses:
+        '200': { description: Results, content: { application/json: { schema: { allOf: [{ $ref: '#/components/schemas/PollResults' }, { type: object, properties: { delivered: { type: boolean }, warning: { type: string } } }] } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/LiveRateLimited' }
+
+  /v1/webinars/{id}/live/notices:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: notify_host
+      summary: Private note to the host's studio (never to viewers)
+      description: Sent only to the host identities LiveKit lists in the room. delivered_to = how many got it; 0 when no host is connected (the note stays in the event history). delivered false (with warning) when LiveKit could not be reached; do not retry.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 300 }
+                level: { type: string, enum: [info, warning], default: info }
+      responses:
+        '201':
+          description: Sent
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event_id, text, level, from, delivered_to, delivered]
+                properties:
+                  event_id: { type: integer }
+                  text: { type: string }
+                  level: { type: string, enum: [info, warning] }
+                  from: { type: string, description: The assistant name }
+                  delivered_to: { type: integer }
+                  delivered: { type: boolean, description: 'false: stored but LiveKit could not be reached; do not retry (see warning)' }
+                  warning: { type: string }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`not_live`: the webinar is not live', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/LiveRateLimited' }
+
+  # Viewer and host routes of the player and studio. Authorization: Bearer <LiveKit JWT> (the token from
+  # POST /v1/webinars/{id}/join or the join page), not an API key; identity and room come from the token.
+  /live/state:
+    get:
+      operationId: getLiveState
+      summary: 'Player/studio: offer, pinned message, open poll and recent chat right now'
+      security: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, role, identity, assistant_name, r, offer, pinned, poll, chat]
+                properties:
+                  status: { type: string, enum: [scheduled, live, ended] }
+                  role: { type: string, enum: [viewer, host] }
+                  identity: { type: string }
+                  assistant_name: { type: string }
+                  r: { type: [string, 'null'], description: "The viewer's own join token (appended to offer links); null for hosts" }
+                  offer: { oneOf: [{ $ref: '#/components/schemas/LiveOffer' }, { type: 'null' }] }
+                  pinned: { type: [object, 'null'], description: '{t: pin, id, text, name, role}' }
+                  poll: { type: [object, 'null'], description: '{id, question, options, multi, answered: choices or null}' }
+                  chat: { type: array, description: 'Last 50 visible messages, {t: msg, id, text, name, role, at}', items: { type: object } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /live/chat:
+    post:
+      operationId: postViewerChat
+      summary: 'Player/studio: send a chat message (stored, then relayed to the room)'
+      description: Name and role come from the token (viewer = registration name, host = token name). One message per 2 s per identity, and at most 20 viewer messages per second per webinar (429 `rate_limited`; hosts are exempt from the second limit). delivered false (with warning) when it is stored but LiveKit did not take it.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id, text]
+              properties:
+                id: { type: string, pattern: '^[A-Za-z0-9]{8,16}$', description: Client nonce, echoed as client_id }
+                text: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        '201': { description: Sent, content: { application/json: { schema: { type: object, properties: { id: { type: integer }, client_id: { type: string }, text: { type: string }, name: { type: string }, role: { type: string }, created_at: { type: string, format: date-time }, delivered: { type: boolean }, warning: { type: string } } } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`not_live`: the webinar is not live', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '413': { description: '`payload_too_large`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: '`rate_limited`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /live/chat/{event_id}/hide:
+    parameters: [{ name: event_id, in: path, required: true, schema: { type: integer } }]
+    post:
+      operationId: hideChatMessage
+      summary: 'Studio: hide a chat message for everyone (host token only); unpins it when pinned'
+      security: []
+      responses:
+        '200': { description: Hidden, content: { application/json: { schema: { type: object, properties: { id: { type: integer }, hidden: { const: true }, delivered: { type: boolean }, warning: { type: string } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: '`host_only`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /live/polls/{poll_id}/answer:
+    parameters: [{ name: poll_id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      operationId: answerPoll
+      summary: 'Player: answer the open poll once (viewer token only)'
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [choices]
+              properties:
+                choices: { type: array, minItems: 1, maxItems: 6, items: { type: integer, minimum: 0, maximum: 5 }, description: 'Option indexes; exactly one unless the poll is multi' }
+      responses:
+        '201': { description: Answered, content: { application/json: { schema: { type: object, properties: { poll_id: { type: string, format: uuid }, choices: { type: array, items: { type: integer } } } } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: '`viewer_only`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`already_answered`, `poll_closed`, or `not_live` (the webinar ended: no answers after the end)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  # <<< wp2 paths
+  # >>> wp3 paths
+  /v1/webinars/{id}/emails:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: get_email_texts
+      summary: Registrant email texts of a webinar
+      description: 'Per kind (confirmation, reminder_24h, reminder_1h, live): subject and intro as {effective, default, overridden, preview}, and when it is sent (offset_minutes from the start; confirmation right after registering). merge_fields lists the placeholders the texts may use ({key} or {key|fallback}). Scope read.'
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/EmailTexts' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      operationId: update_email_texts
+      summary: Change registrant email texts
+      description: 'Per kind an object {subject?, intro?}: a string overrides, null resets that field to the default; a kind set to null resets both. Stored in page.mail and validated like PATCH /v1/webinars/{id}/page (subject one line, max 200; intro max 1000; only known merge fields). Strict. Scope write.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                confirmation: { $ref: '#/components/schemas/EmailTextPatch' }
+                reminder_24h: { $ref: '#/components/schemas/EmailTextPatch' }
+                reminder_1h: { $ref: '#/components/schemas/EmailTextPatch' }
+                live: { $ref: '#/components/schemas/EmailTextPatch' }
+      responses:
+        '200': { description: The texts after the change, content: { application/json: { schema: { $ref: '#/components/schemas/EmailTexts' } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/webinars/{id}/emails/test:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: send_test_email
+      summary: Send a test email to the account owner
+      description: 'Queues one sample of a registrant email with the current texts, "[Test]" in the subject and links to the registration page instead of a personal seat. It goes only to the account email address (tenants.billing_email); there is no recipient field. At most 10 per hour per account. Scope write.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind: { type: string, enum: [confirmation, reminder_24h, reminder_1h, live] }
+      responses:
+        '202':
+          description: Queued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [queued, id, kind, to, webinar_id]
+                properties:
+                  queued: { const: true }
+                  id: { type: string, format: uuid }
+                  kind: { type: string }
+                  to: { type: string, format: email, description: The account email address }
+                  webinar_id: { type: string, format: uuid }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`no_account_email`: the account has no email address', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: '`rate_limited`: 10 test mails in the last hour', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/webinars/{id}/call-list:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: get_call_list
+      summary: Who to call first
+      description: |
+        Every registrant scored 0-100 in code (weights_version 1): attended +15; watch % x 0.30 (max 30); first CTA click +20,
+        each further +5 (max 30); chat message +3 (max 9); question +6 (max 12; a "?" or a leading question word, en/nl);
+        buying-intent word once +10; poll answer +3 (max 6); registration answer +1 (max 3); referred someone +5; came via a
+        registrant's ref +2; unsubscribed -10. Tier hot (score >= 60, or a CTA click and >= 50% watched), warm (>= 30), cold.
+        next_step: call_now (hot), send_followup (warm), nurture (cold attendee), reengage_no_show (did not attend).
+        Sorted by score, CTA clicks, watch time, email. counts are over everyone, data after the tier filter and limit. Scope read.
+      parameters:
+        - { name: tier, in: query, schema: { type: string, examples: [hot, 'hot,warm'] }, description: 'hot, warm, cold or a comma list' }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+        - { name: lang, in: query, schema: { type: string, enum: [en, nl] }, description: Language of the reason texts; default the page language }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/CallList' } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/registrations/{id}/context:
+    parameters: [{ $ref: '#/components/parameters/RegistrationId' }]
+    get:
+      operationId: get_lead_context
+      summary: Everything about one registrant
+      description: 'Registration (answers, utm, ref, source; never join_token), webinar, attendance sessions and watch summary, funnel timeline, chat messages and CTA clicks with mm:ss offset from when the webinar went live (or its planned start), poll answers with the question, score with reasons, mail state (confirmation sent, unsubscribed, suppressed, outbox, follow-up draft) and the same email''s other registrations in this account (max 50). Scope read.'
+      parameters:
+        - { name: lang, in: query, schema: { type: string, enum: [en, nl] } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/LeadContext' } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/registrations/{id}/followup:
+    parameters: [{ $ref: '#/components/parameters/RegistrationId' }]
+    put:
+      operationId: draft_followup
+      summary: Create or replace the follow-up draft
+      description: 'One draft per registration, plain text (no HTML, no merge fields). Nothing is sent. A change of subject or body takes an approval away (status back to draft); the same content keeps it. A skipped draft becomes a draft again. Strict. Scope write.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [subject, body]
+              properties:
+                subject: { type: string, minLength: 1, maxLength: 150, description: One line }
+                body: { type: string, minLength: 1, maxLength: 5000, description: Plain text; blank lines make paragraphs }
+      responses:
+        '200': { description: Replaced, content: { application/json: { schema: { $ref: '#/components/schemas/FollowupDraft' } } } }
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/FollowupDraft' } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`already_sent`: the follow-up is queued or sent and cannot change', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/registrations/{id}/followup/approve:
+    parameters: [{ $ref: '#/components/parameters/RegistrationId' }]
+    post:
+      operationId: approve_followup
+      summary: Approve the follow-up draft
+      description: 'Admin scope only (admin key or the host app): a write key gets 403 `insufficient_scope`, so an agent cannot approve its own drafts. Approves exactly the stored content; pass expected_updated_at to refuse a draft that changed since you read it. Approving an approved draft changes nothing.'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                expected_updated_at: { type: string, format: date-time }
+      responses:
+        '200': { description: Approved, content: { application/json: { schema: { $ref: '#/components/schemas/FollowupDraft' } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '403': { description: '`insufficient_scope`: needs an admin key (details.required)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`already_sent` (queued or sent) or `conflict` (the draft changed)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/webinars/{id}/followups:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: listFollowups
+      summary: Follow-up drafts of a webinar
+      description: 'Every draft with the registrant email and name, oldest first, and counts per status. Scope read. (No MCP tool: get_call_list carries the draft status per person.)'
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [draft, approved, queued, sent, skipped] } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [webinar_id, counts, data]
+                properties:
+                  webinar_id: { type: string, format: uuid }
+                  counts: { type: object, properties: { draft: { type: integer }, approved: { type: integer }, queued: { type: integer }, sent: { type: integer }, skipped: { type: integer } } }
+                  data: { type: array, items: { allOf: [{ $ref: '#/components/schemas/FollowupDraft' }, { type: object, properties: { email: { type: string }, name: { type: string } } }] } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/webinars/{id}/followups/send:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: send_followup
+      summary: Send approved follow-ups
+      description: 'Queues approved drafts of this webinar (all, or only registration_ids) in the mail outbox; they go out like reminders (daily cap, suppressions, billing hold, one-click unsubscribe, reply-to the account email), at most 14 days after the webinar ended. Only this webinar''s own registrants. Per id queued, or skipped with a reason: no_draft, not_approved, already_sent, emails_disabled (draft stays approved), notify_off, unsubscribed, suppressed (draft becomes skipped). A sent mail marks the draft sent and adds a followup.sent live event. Only once the webinar has ended: 409 `not_ended` before (drafts and approvals can be prepared earlier). Strict. Scope write.'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                registration_ids: { type: array, minItems: 1, maxItems: 500, items: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Per registration result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [webinar_id, queued, skipped, results]
+                properties:
+                  webinar_id: { type: string, format: uuid }
+                  queued: { type: integer }
+                  skipped: { type: integer }
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [registration_id, status]
+                      properties:
+                        registration_id: { type: string, format: uuid }
+                        status: { type: string, enum: [queued, skipped] }
+                        reason: { type: string, enum: [no_draft, not_approved, already_sent, emails_disabled, notify_off, unsubscribed, suppressed] }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`not_ended`: the webinar has not ended yet', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  # <<< wp3 paths
+  # >>> wp4 paths
+  /v1/webhooks:
+    get:
+      operationId: list_webhooks
+      summary: List webhooks with their last 10 deliveries
+      description: |
+        At most 10 per account, oldest first. Never the signing secret: it is shown only once, in the POST answer.
+        `disabled_at` is set when 20 deliveries in a row failed (all attempts spent); delete it and create a new one to resume.
+        Read and write keys get `url` cut to its origin (scheme, host, port) with `url_redacted: true`, because receivers often
+        put a token in the path or query; admin keys and the host app see the full URL.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/WebhookWithDeliveries' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      operationId: create_webhook
+      summary: Create a webhook (admin scope)
+      description: |
+        Webinarclose POSTs a JSON event `{id: "evt_<n>", type, created_at, webinar_id, data}` to `url` for every
+        subscribed event, with the headers `Webinarclose-Event`, `Webinarclose-Delivery` (delivery id) and
+        `Webinarclose-Signature: t=<unix seconds>,v1=<hex>`, where v1 is HMAC-SHA256 with the secret over
+        `"<t>.<raw body>"`. Verify it with a constant-time compare and reject a t older than 5 minutes.
+        A 2xx answer within 10 s counts as delivered; redirects are not followed and the response body is ignored.
+        A failed attempt is retried after 1 min, 5 min, 30 min, 2 h, 6 h, 12 h and 24 h, then the delivery is failed
+        (8 attempts). After 20 failed deliveries in a row the webhook is disabled. The payload is built when it is
+        sent, so an erased registration is never delivered afterwards.
+
+        `url` must be https on a public host name: IP addresses, localhost and internal names are refused, and the
+        host must not resolve to a private address when sent (self-hosters can allow private targets with
+        WC_WEBHOOKS_ALLOW_PRIVATE=1). The answer contains `secret` (whsec_...) exactly once (an Idempotency-Key
+        replay answers it as null). OAuth access tokens cannot call this (403 `oauth_not_allowed`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookCreate' }
+      responses:
+        '201':
+          description: Created; the only response that ever contains the secret
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/Webhook' }
+                  - type: object
+                    required: [secret]
+                    properties:
+                      secret: { type: [string, 'null'], pattern: '^whsec_', description: 'Signing secret, shown only now; null on an Idempotency-Key replay, dry_run_placeholder in a dry run' }
+                      redacted_on_replay: { type: array, items: { type: string }, description: 'Only on a replay: the fields that were not stored' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '403': { description: '`insufficient_scope`: not admin. `oauth_not_allowed`: called with an OAuth access token', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: '`limit_reached`: the account already has 10 webhooks', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/webhooks/{id}:
+    parameters: [{ name: id, in: path, required: true, description: Webhook id from list_webhooks, schema: { type: string, format: uuid } }]
+    delete:
+      operationId: delete_webhook
+      summary: Delete a webhook and its delivery log (admin scope)
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, deleted]
+                properties:
+                  id: { type: string, format: uuid }
+                  deleted: { type: boolean, const: true }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/webhooks/{id}/deliveries:
+    parameters: [{ name: id, in: path, required: true, description: Webhook id from list_webhooks, schema: { type: string, format: uuid } }]
+    get:
+      operationId: listWebhookDeliveries
+      summary: Delivery log of one webhook, newest first
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: cursor, in: query, required: false, description: next_cursor of the previous page, schema: { type: string, pattern: '^[1-9][0-9]*$' } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, next_cursor]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/WebhookDelivery' } }
+                  next_cursor: { type: [string, 'null'], description: Pass as cursor for the next page; null on the last page }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  # <<< wp4 paths
+  # >>> wp5 paths
+  /v1/oauth/connections:
+    get:
+      operationId: listOAuthConnections
+      summary: Apps connected through OAuth (admin)
+      description: |
+        Apps (MCP clients such as claude.ai or ChatGPT) with an active OAuth grant on your account: a refresh token that
+        is not used, revoked or expired. One row per app; a token refresh keeps the row and its connected_at. Needs an
+        admin key or a host session. OAuth itself (/oauth/*, /.well-known/*) is not part of this API; see docs/mcp.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/OAuthConnection' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: '`insufficient_scope`: needs an admin key', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/oauth/connections/{client_id}:
+    parameters:
+      - { name: client_id, in: path, required: true, schema: { type: string, examples: [wcc_3q2...] }, description: The client_id from GET /v1/oauth/connections }
+    delete:
+      operationId: revokeOAuthConnection
+      summary: Disconnect an app (admin)
+      description: Revokes every refresh token of this app on your account and every API key minted for it; the app has to ask for consent again. Repeating it is harmless (counts 0).
+      responses:
+        '200':
+          description: Revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [client_id, revoked_refresh_tokens, revoked_keys]
+                properties:
+                  client_id: { type: string }
+                  revoked_refresh_tokens: { type: integer }
+                  revoked_keys: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: '`insufficient_scope`: needs an admin key', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: 'This app has never been connected to your account', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  # <<< wp5 paths
+
+  /v1/webinars/{id}/recordings:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: list_recordings
+      summary: Recordings of a webinar (newest first) and its replay page URL
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, replay_url]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Recording' } }
+                  replay_url: { type: string, format: uri, description: '/w/{slug}/replay (gated: add ?r={join_token}, or visitors register first)' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+
+  /v1/webinars/{id}/recordings/upload:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: createRecordingUpload
+      summary: Upload an old webinar video (step 1 of 2)
+      description: |
+        Returns a presigned PUT URL (valid 1 hour) straight to the private bucket. Content-Type and Content-Length are signed:
+        PUT exactly the declared file with exactly that Content-Type, or the bucket refuses it. Then call complete_url.
+        Any codec and container ffmpeg reads is fine (mp4, mov, webm); the server transcodes it to an MP4 master,
+        an HLS ladder (1080p/720p/480p, never upscaled) and a poster. Use with an on_demand webinar to host an old webinar.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [content_type, size_bytes]
+              properties:
+                content_type: { type: string, enum: [video/mp4, video/quicktime, video/webm] }
+                size_bytes: { type: integer, minimum: 1, maximum: 4294967296, description: 'Max 4 GB' }
+                filename: { type: string, maxLength: 300 }
+      responses:
+        '201':
+          description: Upload URL
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recording_id, status, upload, complete_url]
+                properties:
+                  recording_id: { type: string, format: uuid }
+                  status: { type: string, enum: [uploading] }
+                  upload:
+                    type: object
+                    properties:
+                      method: { type: string, enum: [PUT] }
+                      url: { type: string, format: uri }
+                      headers: { type: object, description: 'Send exactly these (Content-Type; Content-Length is set by your HTTP client from the body)' }
+                      expires_at: { type: string, format: date-time }
+                  complete_url: { type: string, format: uri }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+        '503': { $ref: '#/components/responses/StorageOff' }
+
+  /v1/webinars/{id}/recordings/{rid}/complete:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }, { $ref: '#/components/parameters/RecordingId' }]
+    post:
+      operationId: completeRecordingUpload
+      summary: Register an uploaded video (step 2 of 2); queues the transcode
+      description: Checks the object in the bucket against the declared size and type. A mismatch deletes the object (400 upload_mismatch). Idempotent.
+      responses:
+        '202': { description: Accepted, transcode queued, content: { application/json: { schema: { $ref: '#/components/schemas/Recording' } } } }
+        '200': { description: Already completed before, content: { application/json: { schema: { $ref: '#/components/schemas/Recording' } } } }
+        '400': { description: '`upload_mismatch`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+        '409': { description: '`upload_missing`: nothing uploaded yet', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { $ref: '#/components/responses/StorageOff' }
+
+  /v1/webinars/{id}/recordings/{rid}:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }, { $ref: '#/components/parameters/RecordingId' }]
+    delete:
+      operationId: deleteRecording
+      summary: Delete a recording and all its files (master, HLS, poster, original)
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+        '409': { description: '`recording`: still recording, stop it first. `processing`: being transcoded right now, try again in a few minutes', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/webinars/{id}/recordings/{rid}/download:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }, { $ref: '#/components/parameters/RecordingId' }]
+    get:
+      operationId: get_recording_download
+      summary: Download link for the recording as an MP4 file
+      description: |
+        Returns a presigned GET URL of the MP4 master (H.264 + AAC, faststart), valid 300 seconds. The bucket answers it with
+        `Content-Disposition: attachment; filename="{slug}-{YYYY-MM-DD}.mp4"` and `Content-Type: video/mp4` (both signed into the URL,
+        so they cannot be changed), so a browser saves the file. Ask for a new link for every download. Every plan; as a read it also
+        works for a canceled account until its recordings expire. Not cached (`Cache-Control: no-store`).
+      responses:
+        '200':
+          description: Download link
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url, expires_at, filename, content_type, size_bytes]
+                properties:
+                  url: { type: string, format: uri, description: 'Presigned GET of the MP4, valid until expires_at' }
+                  expires_at: { type: string, format: date-time, description: 'When the link stops working (300 s after the request)' }
+                  filename: { type: string, example: close-more-deals-2026-12-01.mp4 }
+                  content_type: { type: string, enum: [video/mp4] }
+                  size_bytes: { type: ['integer', 'null'], description: 'Size of the MP4 file' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`not_ready`: still recording or processing (or failed); download once status is ready', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '410': { description: '`recording_expired`: the recording passed its expires_at and is no longer available, or `tenant_deleted`: this account is marked for deletion', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { $ref: '#/components/responses/StorageOff' }
+
+  /v1/webinars/{id}/recording/start:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: startRecording
+      summary: Start recording the live room now
+      description: 'Usually not needed. with record true (default) recording starts by itself when a host publishes a track, and stops when the webinar ends. Room composite, speaker layout, 1080p30, H.264 High ~3 Mbit/s + AAC 128k 48 kHz, MP4.'
+      responses:
+        '201': { description: Recording, content: { application/json: { schema: { type: object, properties: { recording_id: { type: string, format: uuid }, status: { type: string } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+        '409': { description: '`not_live` or `already_recording`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '502': { description: '`egress_failed`: LiveKit egress refused (not running, or no CPU budget left)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { $ref: '#/components/responses/StorageOff' }
+
+  /v1/webinars/{id}/recording/stop:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: stopRecording
+      summary: Stop the running recording (the MP4 is finalised and transcoded)
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { stopped: { type: integer } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+        '503': { $ref: '#/components/responses/StorageOff' }
+
+  /v1/webinars/{id}/replay/send:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: sendReplay
+      summary: (Re)send the replay mails, or one test mail
+      description: |
+        Replay mails also queue by themselves when a recording is ready (page.replay.enabled and emails_enabled).
+        Attended (joined the live room) get replay_attended, the others replay_noshow; on an on_demand webinar everyone gets replay_access.
+        Idempotent per registration: whoever already has a replay mail gets none, so this only reaches registrants without one.
+        Unsubscribed and notify:false registrants are skipped. test_to sends one test mail (subject prefixed [Test]) to that address only, max 10 per hour.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                segment: { type: string, enum: [all, attended, noshow], default: all }
+                test_to: { type: string, format: email }
+      responses:
+        '200':
+          description: Queued (or test sent)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  queued: { type: integer }
+                  segment: { type: string }
+                  test_sent: { type: boolean }
+                  kind: { type: string, enum: [replay_attended, replay_noshow, replay_access] }
+                  provider_id: { type: string }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/TenantDeleted' }
+        '409': { description: '`no_recording`, `not_ended`, `emails_disabled`, `replay_off_or_expired`, or `suppressed` (test_to bounced or complained before)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: '`rate_limited` (test mails)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: '`mail_not_configured` (test_to)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+components:
+  securitySchemes:
+    apiKey:
+      type: http
+      scheme: bearer
+      description: '`wc_live_...` or `wc_test_...`. A key of an account marked for deletion only works for GET /v1/tenant/export and DELETE /v1/tenant; everything else answers 410 `tenant_deleted`.'
+    publishableKey:
+      type: http
+      scheme: bearer
+      description: '`wc_pub_...`: public, safe in browser code. Only reads public webinar info and registers attendees.'
+  parameters:
+    WebinarId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    RegistrationId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    RecordingId:
+      name: rid
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  responses:
+    Unauthorized: { description: Missing or invalid API key, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    NotFound: { description: 'Not found, or it belongs to another account', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    BillingOff: { description: '`billing_not_configured`: this install runs without Stripe', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    LiveRateLimited: { description: '`rate_limited`: more than 30 live writes in 10 s with this key (or host session); wait for Retry-After', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    BillingInactive: { description: '`billing_inactive`: the subscription is canceled, refunded, unpaid or past_due for more than 7 days. Reads still work; fix billing with POST /v1/billing/portal.', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Gone: { description: '`webinar_unavailable`: the tenant of this webinar has no active subscription', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    OriginNotAllowed: { description: '`origin_not_allowed`: the Origin header is not in the account allowed_origins list', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    TenantDeleted: { description: '`tenant_deleted`: this account is marked for deletion; only GET /v1/tenant/export, DELETE /v1/tenant and DELETE /v1/keys/{id} work', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    WebinarLive: { description: '`webinar_live`: end the live webinar first', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    StorageOff: { description: '`storage_not_configured`: this install has no recording bucket (WC_S3_*)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Invalid: { description: 'Invalid request body (`invalid_request`). Every request body is strict: an unknown field is refused, named in the message ("Unknown field(s): page.titel") and listed in details.unknown_fields (nested fields as a.b)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, examples: [unauthorized, not_found, invalid_request, webinar_full, webinar_ended, registration_not_found, max_viewers_too_high, server_full, billing_inactive, webinar_unavailable, webinar_live, tenant_deleted, export_in_progress, live_key_required, oauth_not_allowed] }
+            message: { type: string }
+            details: {}
+    ApiKey:
+      type: object
+      required: [id, label, mode, prefix, hint, display, created_at, last_used_at, revoked_at]
+      properties:
+        id: { type: string, format: uuid }
+        label: { type: [string, 'null'] }
+        mode: { type: string, enum: [live, test] }
+        prefix: { type: string, examples: [wc_live_] }
+        hint: { type: string, description: Last 4 characters of the key }
+        display: { type: string, examples: [wc_live_...a1b2] }
+        created_at: { type: string, format: date-time }
+        last_used_at: { type: [string, 'null'], format: date-time, description: Updated at most once a minute }
+        revoked_at: { type: [string, 'null'], format: date-time }
+    WebinarCreate:
+      type: object
+      additionalProperties: false
+      required: [title, max_viewers]
+      description: starts_at and duration_min are required unless on_demand is true.
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        starts_at: { type: string, format: date-time }
+        duration_min: { type: integer, minimum: 1, maximum: 1440, description: 'Required unless on_demand. On-demand: taken from the recording once it is ready' }
+        max_viewers: { type: integer, minimum: 1, maximum: 100000, description: 'Capped by your plan (starter 20, pro 100, business 300, scale 750) and by what the server carries at once (default 750). Above the cap: 400 max_viewers_too_high with details.limit' }
+        record: { type: boolean, default: true, description: 'Record the live room (LiveKit egress) when the host goes live; needs a bucket (WC_S3_*)' }
+        on_demand: { type: boolean, default: false, description: 'No live session: the webinar hosts an uploaded recording. Created with status ended; page.replay defaults to enabled and gated, so the hosted page is a replay sign-up (lead capture)' }
+        slug: { type: string, pattern: '^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$', description: 'Globally unique; hosted page at /w/{slug}. Default: title plus a random suffix' }
+        emails_enabled: { type: boolean, default: true, description: 'false: Webinarclose sends no confirmation or reminder mails for this webinar (you send your own)' }
+        link_delivery: { type: string, enum: [instant, email_only], default: instant, description: 'instant: a new public registrant sees their personal link right away. email_only: every public registration answers "check your inbox" and the link only goes by mail (needs emails_enabled)' }
+        page: { $ref: '#/components/schemas/Page', description: 'Hosted page and mail settings (language, title, timezone, ...), same fields as PATCH /v1/webinars/{id}/page' }
+    Webinar:
+      type: object
+      required: [id, tenant_id, title, slug, page, starts_at, duration_min, status, max_viewers, created_at, ended_at]
+      properties:
+        id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        title: { type: string }
+        starts_at: { type: string, format: date-time }
+        duration_min: { type: integer }
+        status: { type: string, enum: [scheduled, live, ended] }
+        max_viewers: { type: integer }
+        created_at: { type: string, format: date-time }
+        ended_at: { type: [string, 'null'], format: date-time }
+        slug: { type: string }
+        page: { $ref: '#/components/schemas/Page' }
+        emails_enabled: { type: boolean }
+        link_delivery: { type: string, enum: [instant, email_only] }
+        paused_at: { type: [string, 'null'], format: date-time, description: 'Live, but the host is away since this time (room closed or no host in it). Viewers see "The host will be right back". Cleared when a host joins; after 30 minutes the webinar ends.' }
+        host_track_at: { type: [string, 'null'], format: date-time, description: 'Last time the host was seen publishing video' }
+        kind: { type: string, enum: [live, on_demand] }
+        record: { type: boolean }
+    Recording:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        webinar_id: { type: string, format: uuid }
+        source: { type: string, enum: [egress, upload] }
+        status: { type: string, enum: [starting, recording, uploading, processing, ready, failed, purging] }
+        size_bytes: { type: ['integer', 'null'], description: Size of the original }
+        duration_s: { type: ['number', 'null'] }
+        renditions: { type: array, items: { type: object, properties: { name: { type: string }, height: { type: integer }, bandwidth: { type: integer }, bytes: { type: integer } } } }
+        error: { type: ['string', 'null'] }
+        created_at: { type: string, format: date-time }
+        ready_at: { type: ['string', 'null'], format: date-time }
+        expires_at: { type: ['string', 'null'], format: date-time, description: 'When the recording is deleted (by plan: starter 30 days, pro 365 days after recording; business and scale none). null: kept while the subscription is active' }
+    RegistrationCreate:
+      type: object
+      additionalProperties: false
+      required: [email, name]
+      properties:
+        email: { type: string, format: email }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        notify: { type: boolean, default: true, description: 'false: no Webinarclose mails for this registrant. A repeat call with notify set updates it' }
+        answers: { type: object, description: 'Custom fields by key (page.fields). Unknown keys, wrong types and missing required fields: 400 with error.details.answers {key: required|invalid|unknown}. A repeat call merges answers' }
+        utm: { $ref: '#/components/schemas/Source/properties/utm' }
+        ref: { $ref: '#/components/schemas/Source/properties/ref' }
+        referrer: { $ref: '#/components/schemas/Source/properties/referrer' }
+    Registration:
+      type: object
+      required: [id, tenant_id, webinar_id, email, name, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        webinar_id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        name: { type: string }
+        join_token: { type: string, format: uuid, description: 'Secret; pass it to /join as a viewer. Always in create; in lists only for write and admin scope' }
+        join_url: { type: string, format: uri, description: 'Personal link /w/{slug}/join?r=join_token (returned by create only)' }
+        answers: { type: object, description: Custom field answers by key }
+        utm: { type: object }
+        ref: { type: ['string', 'null'], description: Referral code this registration came in with }
+        referrer: { type: ['string', 'null'] }
+        ref_code: { type: string, description: 'This registrant''s own share code: /w/{slug}?ref={ref_code}' }
+        created_at: { type: string, format: date-time }
+    Page:
+      type: object
+      additionalProperties: false
+      description: 'Hosted page content. URLs are https or a path starting with /. All text is escaped; description is plain text (blank line = new paragraph).'
+      properties:
+        logo_url: { type: string }
+        website_url: { type: string }
+        brand_color: { type: string, pattern: '^#[0-9a-fA-F]{6}$', description: Button text turns black or white, whichever contrasts more }
+        cover_url: { type: string }
+        title: { type: string, maxLength: 200, description: Overrides the webinar title on the page }
+        subtitle: { type: string, maxLength: 300 }
+        description: { type: string, maxLength: 5000 }
+        hosts:
+          type: array
+          maxItems: 6
+          items: { type: object, required: [name], additionalProperties: false, properties: { name: { type: string }, role: { type: string }, photo_url: { type: string } } }
+        agenda: { type: array, maxItems: 20, items: { type: string } }
+        learn: { type: array, maxItems: 20, items: { type: string }, description: "What you'll learn" }
+        faq:
+          type: array
+          maxItems: 20
+          items: { type: object, required: [q, a], additionalProperties: false, properties: { q: { type: string }, a: { type: string } } }
+        language: { type: string, enum: [en, nl] }
+        timezone: { type: string, examples: [Europe/Amsterdam], description: 'Server-rendered time zone; the browser then shows local time' }
+        consent_text: { type: string, maxLength: 500, description: Shows an optional consent checkbox }
+        thank_you_text: { type: string, maxLength: 1000 }
+        redirect_url: { type: string, description: 'After registering, go here with ?wc_token=... (plus the utm_* the visitor came with) instead of the confirmation page' }
+        fields:
+          type: array
+          maxItems: 10
+          description: 'Custom registration fields, shown on the hosted page and by embed.js, validated server side, stored in registration.answers. { "key": "company" } and { "key": "phone" } are built in (label and type default).'
+          items: { $ref: '#/components/schemas/FormField' }
+        ctas:
+          type: array
+          maxItems: 5
+          description: 'Buttons that go through /c/{webinar_id}/{key}?r=join_token (logged as cta_click, then 302 to url). The first one is the thank-you next step, e.g. "Book a call".'
+          items: { type: object, required: [key, label, url], additionalProperties: false, properties: { key: { type: string, pattern: '^[a-z0-9-]{1,32}$' }, label: { type: string, maxLength: 80 }, url: { type: string } } }
+        share: { type: boolean, description: 'Thank-you page shows a personal invite link /w/{slug}?ref={ref_code}; sign-ups through it count as referrals' }
+        replay:
+          type: object
+          additionalProperties: false
+          required: [enabled]
+          description: |
+            Hosted replay at /w/{slug}/replay (HLS with quality and speed menus, MP4 fallback, mobile first). Default: off for live webinars, on for on_demand.
+            When enabled and the live session is over, the registration page becomes a replay sign-up and new registrants land on the replay.
+            Media URLs are presigned (segments 10 min) behind our own redirects; the bucket stays private.
+          properties:
+            enabled: { type: boolean }
+            gated: { type: boolean, default: true, description: 'true: only registrants watch (?r={join_token}); others register first. false: anyone with the link' }
+            deadline_at: { type: string, format: date-time, description: 'After this the replay page says it is no longer available (410) and no replay mails go out' }
+            cta: { type: string, description: 'Key of one of ctas shown under the player (default: the first); clicks count as replay_cta_click' }
+        thank_you_title: { type: string, maxLength: 200, description: 'Heading after registering. Takes merge fields, e.g. "Thanks {first_name|there}!"' }
+        mail:
+          type: object
+          additionalProperties: false
+          description: 'Own subject and/or intro per mail kind (confirmation, reminder_24h, reminder_1h, live); missing parts use the default copy. Takes merge fields.'
+          properties:
+            confirmation: { $ref: '#/components/schemas/MailOverride' }
+            reminder_24h: { $ref: '#/components/schemas/MailOverride' }
+            reminder_1h: { $ref: '#/components/schemas/MailOverride' }
+            live: { $ref: '#/components/schemas/MailOverride' }
+            replay_attended: { $ref: '#/components/schemas/MailOverride' }
+            replay_noshow: { $ref: '#/components/schemas/MailOverride' }
+            replay_access: { $ref: '#/components/schemas/MailOverride' }
+    FunnelRow:
+      type: object
+      description: 'utm_source or ref (null = none) with the count per step; by_ref rows may carry referred_by {registration_id, email}'
+      properties:
+        utm_source: { type: ['string', 'null'] }
+        ref: { type: ['string', 'null'] }
+        page_view: { type: integer }
+        registered: { type: integer }
+        joined: { type: integer }
+        watched_50: { type: integer }
+        cta_click: { type: integer }
+    FormField:
+      type: object
+      additionalProperties: false
+      required: [key]
+      properties:
+        key: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$', description: 'Not name, email, first_name, webinar_title, title, host, consent, website, ref, referrer or utm_*' }
+        label: { type: string, maxLength: 200, description: Required except for the built-ins company and phone }
+        type: { type: string, enum: [text, email, tel, select, checkbox, textarea], default: text }
+        required: { type: boolean, default: false }
+        options: { type: array, minItems: 1, maxItems: 20, items: { type: string }, description: Only and always for select }
+    MailOverride:
+      type: object
+      additionalProperties: false
+      description: 'Merge fields: {first_name}, {name}, {company}, any field key, {webinar_title}, {host}; {key|fallback} when empty. Registrant values that look like a link, a domain or markup, or are over 40 characters, are left out (fallback shows). An unknown merge field is a 400 on save.'
+      properties:
+        subject: { type: string, maxLength: 200 }
+        intro: { type: string, maxLength: 1000 }
+    Source:
+      type: object
+      description: First touch; a repeat registration never changes it
+      properties:
+        utm: { type: object, additionalProperties: false, properties: { source: { type: string }, medium: { type: string }, campaign: { type: string }, content: { type: string }, term: { type: string } } }
+        ref: { type: string, pattern: '^[A-Za-z0-9_-]{1,64}$', description: 'Referral code: a registrant ref_code (share link) or your own partner code' }
+        referrer: { type: string, maxLength: 500, description: http(s) URL }
+    PagePatch:
+      description: Any Page field (null removes it), plus an optional new slug.
+      allOf: [{ $ref: '#/components/schemas/Page' }]
+      properties:
+        slug: { type: string }
+    EmbedSettings:
+      type: object
+      required: [publishable_key, allowed_origins]
+      properties:
+        publishable_key: { type: string, examples: [wc_pub_0123456789abcdef0123456789abcdef] }
+        allowed_origins: { type: array, items: { type: string } }
+    PublicWebinar:
+      type: object
+      required: [id, title, starts_at, duration_min, status, registration_open, page_url, brand_color, on_brand_color, page, fields]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        starts_at: { type: string, format: date-time }
+        duration_min: { type: integer }
+        status: { type: string, enum: [scheduled, live, ended] }
+        registration_open: { type: boolean }
+        page_url: { type: string, format: uri }
+        brand_color: { type: string }
+        on_brand_color: { type: string, enum: ['#000000', '#ffffff'] }
+        page: { $ref: '#/components/schemas/Page', description: 'Without mail (templates are not public)' }
+        fields: { type: array, items: { $ref: '#/components/schemas/FormField' }, description: 'page.fields with labels and types resolved' }
+    PublicRegistration:
+      type: object
+      required: [registration_id, webinar_id, token, starts_at, join_url, embed_url, ics_url, google_calendar_url]
+      properties:
+        registration_id: { type: string, format: uuid }
+        webinar_id: { type: string, format: uuid }
+        token: { type: string, format: uuid, description: Personal join token; pass it on to your thank-you page }
+        starts_at: { type: string, format: date-time }
+        join_url: { type: string, format: uri, description: '/w/{slug}/join?r=token: waiting room, live player or ended page' }
+        embed_url: { type: string, format: uri, description: '/embed/{id}?r=token: the same, for an iframe on an allowed origin' }
+        ics_url: { type: string, format: uri }
+        google_calendar_url: { type: string, format: uri }
+        next_step: { type: ['object', 'null'], properties: { label: { type: string }, url: { type: string, format: uri } }, description: 'First page.ctas entry, as a tracked /c/ link' }
+        share_url: { type: ['string', 'null'], format: uri, description: 'Personal invite link when page.share is on' }
+        replay_url: { type: ['string', 'null'], format: uri, description: 'Personal replay link when the live session is over and page.replay is on' }
+    Deleted:
+      type: object
+      required: [id, deleted]
+      properties:
+        id: { type: string, format: uuid }
+        deleted: { const: true }
+    ContactErasure:
+      type: object
+      required: [email, registrations, attendance, funnel_events, mail_outbox, events_scrubbed, live_events, poll_answers, followup_drafts, webhook_deliveries]
+      properties:
+        email: { type: string, format: email, description: Lowercased }
+        registrations: { type: integer }
+        attendance: { type: integer }
+        funnel_events: { type: integer }
+        mail_outbox: { type: integer }
+        events_scrubbed: { type: integer, description: LiveKit event payloads from which the name and identity were removed }
+        live_events: { type: integer, description: 'Live events of this person (registration, chat messages, CTA clicks, poll answers, follow-up sent)' }
+        poll_answers: { type: integer }
+        followup_drafts: { type: integer }
+        webhook_deliveries: { type: integer, description: Pending and logged webhook deliveries of those live events }
+    RegistrationExport:
+      type: object
+      required: [registration, webinar, attendance, funnel_events, mail_outbox, events, live_events, poll_answers, followup]
+      properties:
+        registration: { type: object, description: 'The registration row without join_token and unsub_token' }
+        webinar: { type: object, properties: { id: { type: string, format: uuid }, title: { type: string }, slug: { type: string }, starts_at: { type: string, format: date-time } } }
+        attendance: { type: array, items: { type: object } }
+        funnel_events: { type: array, items: { type: object, properties: { id: { type: string }, type: { type: string }, data: { type: object }, created_at: { type: string, format: date-time } } } }
+        mail_outbox: { type: array, items: { type: object, properties: { kind: { type: string }, status: { type: string }, send_at: { type: string, format: date-time }, sent_at: { type: ['string', 'null'], format: date-time }, attempts: { type: integer } } } }
+        events: { type: array, items: { type: object }, description: 'LiveKit webhook events of this viewer (participant.identity viewer:{id}), while they are kept' }
+        live_events: { type: array, items: { type: object, properties: { id: { type: string }, type: { type: string }, actor: { type: string }, data: { type: object }, created_at: { type: string, format: date-time } } }, description: 'Live events of this person (chat messages, CTA clicks, poll answers), while they are kept' }
+        poll_answers: { type: array, items: { type: object, properties: { poll_id: { type: string, format: uuid }, question: { type: string }, options: { type: array, items: { type: string } }, choices: { type: array, items: { type: integer } }, created_at: { type: string, format: date-time } } } }
+        followup: { type: ['object', 'null'], description: 'The follow-up draft for this registration (subject, body, status), if any' }
+    TenantExport:
+      type: object
+      required: [format, exported_at, tenant, api_keys, webinars, registrations, attendance, funnel_events, mail_outbox, events, recordings, mail_suppressions, complete]
+      properties:
+        format: { const: webinarclose-export-v1 }
+        exported_at: { type: string, format: date-time }
+        tenant: { type: object, description: 'id, name, created_at, plan, billing_status, billing_email, paid_at, refunded_at, stripe_customer_id, stripe_subscription_id, publishable_key, allowed_origins, deletion_requested_at, hide_badge, past_due_since' }
+        api_keys: { type: array, items: { type: object }, description: 'id, mode, key_hint, label, created_at, last_used_at, revoked_at (never the key or its hash)' }
+        webinars: { type: array, items: { type: object } }
+        registrations: { type: array, items: { type: object }, description: 'Registration rows without join_token and unsub_token' }
+        attendance: { type: array, items: { type: object } }
+        funnel_events: { type: array, items: { type: object } }
+        mail_outbox: { type: array, items: { type: object }, description: 'id, tenant_id, registration_id, kind, status, to_email, lang, send_at, next_attempt_at, attempts, last_error, provider_id, sent_at, created_at (never secret, the raw login link)' }
+        events: { type: array, items: { type: object } }
+        recordings: { type: array, items: { type: object }, description: 'Recording rows (status, sizes, object keys in the bucket). The video files are not in the export; they play on the replay page until the account is erased' }
+        mail_suppressions: { type: array, items: { type: object }, description: "id, tenant_id, email, reason, created_at: this account's own suppressions (spam complaints about its mails); never the global (hard bounce) rows" }
+        complete: { const: true, description: 'Always the last key; missing means the download was cut off' }
+    TenantDeletion:
+      type: object
+      required: [tenant_id, deletion_requested_at, erase_after, message]
+      properties:
+        tenant_id: { type: string, format: uuid }
+        deletion_requested_at: { type: string, format: date-time }
+        erase_after: { type: string, format: date-time, description: deletion_requested_at plus 30 days }
+        message: { type: string }
+    # Marker regions (PLAN.md section 7): each work package adds its new schemas only between its own markers.
+    # >>> wp1 schemas
+    ScopedApiKey:
+      allOf:
+        - { $ref: '#/components/schemas/ApiKey' }
+        - type: object
+          required: [scope, expires_at]
+          properties:
+            scope: { type: string, enum: [read, write, admin], description: 'Keys from before scopes existed are admin' }
+            expires_at: { type: [string, 'null'], format: date-time, description: 'null = never. Keys minted for an OAuth connection expire after 1 hour; an expired key answers 401.' }
+    AuditEntry:
+      type: object
+      required: [id, created_at, actor, key_id, oauth_client_id, session_via, tool, method, path, args_hash, status, dry_run, idempotent_replay, ip, event]
+      properties:
+        id: { type: string, description: Increasing number as a string }
+        created_at: { type: string, format: date-time }
+        actor: { type: string, enum: [key, session, oauth], description: 'key: an API key; session: the host app; oauth: a key of an OAuth connection' }
+        key_id: { type: [string, 'null'], format: uuid }
+        oauth_client_id: { type: [string, 'null'], format: uuid }
+        session_via: { type: [string, 'null'], enum: [host_app, null] }
+        tool: { type: [string, 'null'], description: 'MCP tool name as the client states it (X-Webinarclose-Tool header); not verified, any REST caller can send it' }
+        method: { type: string, examples: [POST] }
+        path: { type: string, description: Without the query string, examples: [/v1/webinars] }
+        args_hash: { type: [string, 'null'], description: 'sha256 hex of the raw request body; null without a body' }
+        status: { type: integer, description: 'HTTP status of the call (for a dry run: the status the real call would have had)' }
+        dry_run: { type: boolean }
+        idempotent_replay: { type: boolean }
+        ip: { type: [string, 'null'], description: 'Caller address (IPv6 as its /64); null for the host app' }
+        event: { type: [string, 'null'], enum: [oauth_grant, oauth_token, oauth_code_reuse, oauth_refresh_reuse, oauth_revoke, null], description: 'OAuth event outside /v1 (path /oauth/...); null for a /v1 write' }
+    DryRunResult:
+      type: object
+      required: [dry_run, status, result]
+      properties:
+        dry_run: { const: true }
+        status: { type: integer, description: Status the real call would have answered }
+        result: { description: Body the real call would have answered; nothing was changed }
+    # <<< wp1 schemas
+    # >>> wpb schemas
+    Account:
+      type: object
+      required: [tenant_id, name, plan, billing, hide_badge, badge, assistant_name, publishable_key, allowed_origins, caps, key]
+      properties:
+        tenant_id: { type: string, format: uuid }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+        plan: { type: [string, 'null'], enum: [starter, pro, business, null] }
+        account_email: { type: [string, 'null'] }
+        billing:
+          type: object
+          properties:
+            status: { type: string }
+            ok: { type: boolean, description: false = writes answer 402 billing_inactive }
+            paid_at: { type: [string, 'null'], format: date-time }
+            refunded_at: { type: [string, 'null'], format: date-time }
+            past_due_since: { type: [string, 'null'], format: date-time }
+            refundable_until: { type: [string, 'null'], format: date-time }
+            portal_available: { type: boolean }
+        hide_badge: { type: boolean }
+        badge: { type: boolean }
+        can_hide_badge: { type: boolean }
+        assistant_name: { type: [string, 'null'], description: null = "Assistant" }
+        publishable_key: { type: string }
+        allowed_origins: { type: array, items: { type: string } }
+        caps:
+          type: object
+          properties:
+            max_viewers: { type: integer }
+            server_max_viewers: { type: integer }
+            api_registrations_per_day: { type: integer }
+            api_registrations_last_24h: { type: integer }
+            mails_per_day: { type: integer }
+        key:
+          type: object
+          required: [id, scope, mode, actor]
+          properties:
+            id: { type: [string, 'null'], format: uuid }
+            scope: { type: string, enum: [read, write, admin] }
+            mode: { type: string, enum: [live, test] }
+            actor: { type: string, enum: [key, session, oauth] }
+    Health:
+      type: object
+      required: [ok, at, checks, live]
+      properties:
+        ok: { type: boolean }
+        at: { type: string, format: date-time }
+        checks: { type: object, description: 'db, livekit, outbox (failed_24h, backlog), webhooks (failing): each with ok. Below admin scope a failing webhook url is cut to its origin (url_redacted true), because receivers often put a token in the path or query.' }
+        live: { type: array, items: { type: object } }
+    PageView:
+      type: object
+      required: [webinar_id, slug, page_url, page, resolved]
+      properties:
+        webinar_id: { type: string, format: uuid }
+        slug: { type: string }
+        page_url: { type: string, format: uri }
+        page: { $ref: '#/components/schemas/Page' }
+        resolved: { type: object, description: 'title, language, timezone, brand_color, on_brand_color, fields, share, consent_text, thank_you_title, ctas (with click_url)' }
+    RegistrationImport:
+      type: object
+      required: [webinar_id, on_duplicate, counts, daily_cap, results]
+      properties:
+        webinar_id: { type: string, format: uuid }
+        on_duplicate: { type: string, enum: [skip, update] }
+        counts: { type: object, properties: { created: { type: integer }, updated: { type: integer }, skipped: { type: integer }, invalid: { type: integer }, capped: { type: integer } } }
+        daily_cap: { type: object, properties: { cap: { type: integer }, used: { type: integer } } }
+        results:
+          type: array
+          items:
+            type: object
+            required: [index, email, status]
+            properties:
+              index: { type: integer }
+              email: { type: [string, 'null'] }
+              status: { type: string, enum: [created, updated, skipped, invalid, capped] }
+              registration_id: { type: string, format: uuid }
+              error: { type: object, properties: { code: { type: string }, message: { type: string }, details: {} } }
+    RegistrantExport:
+      type: object
+      required: [webinar_id, count, truncated, data]
+      properties:
+        webinar_id: { type: string, format: uuid }
+        count: { type: integer }
+        truncated: { type: boolean }
+        data: { type: array, items: { type: object } }
+    # <<< wpb schemas
+    # >>> wp2 schemas
+    LiveEventType:
+      type: string
+      enum: [registration.created, webinar.live, webinar.ended, viewer.joined, viewer.left, cta.clicked, chat.message, chat.hidden,
+        message.pinned, offer.shown, offer.hidden, poll.started, poll.answered, poll.ended, host.notice, followup.sent]
+    LiveEvent:
+      type: object
+      required: [id, type, actor, registration_id, created_at, data]
+      properties:
+        id: { type: integer, description: Increasing; use it as the cursor }
+        type: { $ref: '#/components/schemas/LiveEventType' }
+        actor: { type: string, enum: [viewer, host, assistant, api, system] }
+        registration_id: { type: [string, 'null'], format: uuid }
+        created_at: { type: string, format: date-time }
+        data:
+          type: object
+          description: |
+            Per type: registration.created {registration_id, email, name, source, utm}; viewer.joined {}; viewer.left {seconds};
+            cta.clicked {cta}; chat.message {text, name, role, hidden}; chat.hidden {event_id}; message.pinned {event_id or null};
+            offer.shown {cta_key, label, headline}; offer.hidden {cta_key}; poll.started {poll_id, question, options, multi};
+            poll.answered {poll_id, choices}; poll.ended {poll_id, question, options, results {counts, pct, total}};
+            host.notice {text, level, from}; webinar.live and webinar.ended {}.
+    ChatMessage:
+      type: object
+      required: [id, created_at, name, role, text, hidden, registration_id]
+      properties:
+        id: { type: integer, description: Event id (pin_message takes it) }
+        created_at: { type: string, format: date-time }
+        name: { type: string }
+        role: { type: string, enum: [viewer, host, assistant], description: 'assistant messages show an "AI assistant" badge to viewers' }
+        text: { type: string }
+        hidden: { type: boolean }
+        registration_id: { type: [string, 'null'], format: uuid, description: Set for viewer messages }
+    LiveOffer:
+      type: object
+      required: [key, label, headline, href]
+      properties:
+        key: { type: string }
+        label: { type: string }
+        headline: { type: [string, 'null'] }
+        href: { type: string, examples: ['/c/6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b/book-demo'], description: 'Click tracker path; the player appends ?r={join token}' }
+    LiveDelivery:
+      type: object
+      required: [delivered]
+      properties:
+        delivered: { type: boolean, description: 'true: relayed to the room. false: stored, but LiveKit did not take it; do not retry (that would do it twice)' }
+        warning: { type: string, description: Only when delivered is false }
+    PollResults:
+      type: object
+      required: [event_id, poll_id, question, multi, status, closed_at, total, results]
+      properties:
+        event_id: { type: [integer, 'null'], description: The poll.ended event; null when the poll was already closed }
+        poll_id: { type: string, format: uuid }
+        question: { type: string }
+        multi: { type: boolean }
+        status: { const: closed }
+        closed_at: { type: string, format: date-time }
+        total: { type: integer, description: People who answered }
+        results:
+          type: array
+          items:
+            type: object
+            required: [index, option, count, pct]
+            properties: { index: { type: integer }, option: { type: string }, count: { type: integer }, pct: { type: integer } }
+    # <<< wp2 schemas
+    # >>> wp3 schemas
+    EmailTextPatch:
+      type: ['object', 'null']
+      additionalProperties: false
+      description: null resets both texts of this kind to the defaults
+      properties:
+        subject: { type: ['string', 'null'], maxLength: 200, description: 'One line; null = default' }
+        intro: { type: ['string', 'null'], maxLength: 1000, description: 'null = default' }
+    EmailText:
+      type: object
+      required: [effective, default, overridden, preview]
+      properties:
+        effective: { type: string, description: The template in use (override or default) }
+        default: { type: string }
+        overridden: { type: boolean }
+        preview: { type: string, description: 'effective with merge fields filled for no particular person (fallbacks shown)' }
+    EmailTexts:
+      type: object
+      required: [webinar_id, language, emails_enabled, merge_fields, kinds]
+      properties:
+        webinar_id: { type: string, format: uuid }
+        language: { type: string, enum: [en, nl] }
+        emails_enabled: { type: boolean }
+        merge_fields: { type: array, items: { type: string } }
+        kinds:
+          type: array
+          items:
+            type: object
+            required: [kind, send, subject, intro]
+            properties:
+              kind: { type: string, enum: [confirmation, reminder_24h, reminder_1h, live] }
+              send:
+                type: object
+                properties:
+                  when: { type: string, enum: [on_registration, before_start, at_start] }
+                  offset_minutes: { type: ['integer', 'null'] }
+                  scheduled_at: { type: ['string', 'null'], format: date-time }
+              subject: { $ref: '#/components/schemas/EmailText' }
+              intro: { $ref: '#/components/schemas/EmailText' }
+    ScoredLead:
+      type: object
+      required: [registration_id, email, name, tier, score, next_step, reasons, signals, followup]
+      properties:
+        registration_id: { type: string, format: uuid }
+        email: { type: string }
+        name: { type: string }
+        tier: { type: string, enum: [hot, warm, cold] }
+        score: { type: integer, minimum: 0, maximum: 100 }
+        next_step: { type: string, enum: [call_now, send_followup, nurture, reengage_no_show] }
+        reasons:
+          type: array
+          items:
+            type: object
+            required: [code, points, text]
+            properties:
+              code: { type: string, enum: [attended, watched, cta, questions, chat, buying_intent, polls, answers, referred, via_ref, unsubscribed, suppressed, utm_source, no_show] }
+              points: { type: integer }
+              text: { type: string, examples: ['watched 92% (41 of 45 min)'] }
+        signals: { type: object, description: 'attended, watch_s, watch_pct, duration_min, cta_clicks, cta_keys, chat_messages, questions, buying_intent, poll_answers, custom_answers_filled, referrals_made, came_via_ref, utm_source, unsubscribed, suppressed' }
+        followup: { type: object, properties: { status: { type: ['string', 'null'], enum: [draft, approved, queued, sent, skipped, null] } } }
+    CallList:
+      type: object
+      required: [webinar_id, scored_at, weights_version, lang, total, counts, data]
+      properties:
+        webinar_id: { type: string, format: uuid }
+        scored_at: { type: string, format: date-time }
+        weights_version: { const: 1 }
+        lang: { type: string, enum: [en, nl] }
+        total: { type: integer }
+        counts: { type: object, properties: { hot: { type: integer }, warm: { type: integer }, cold: { type: integer } } }
+        data: { type: array, items: { $ref: '#/components/schemas/ScoredLead' } }
+    LeadContext:
+      type: object
+      required: [registration, webinar, sessions, watch, timeline, chat, polls, cta_clicks, score, mail, other_registrations]
+      properties:
+        registration: { type: object }
+        webinar: { type: object }
+        sessions: { type: array, items: { type: object } }
+        watch: { type: object, properties: { seconds: { type: integer }, minutes: { type: integer }, pct: { type: integer }, duration_min: { type: integer }, sessions: { type: integer } } }
+        timeline: { type: array, items: { type: object, properties: { type: { type: string }, data: { type: object }, at: { type: string, format: date-time }, offset: { type: string, examples: ['12:30', '-02:10:00'] } } } }
+        chat: { type: array, items: { type: object, properties: { event_id: { type: string }, text: { type: string }, hidden: { type: boolean }, at: { type: string, format: date-time }, offset: { type: string } } } }
+        polls: { type: array, items: { type: object, properties: { poll_id: { type: string, format: uuid }, question: { type: string }, answers: { type: array, items: { type: string } }, at: { type: string, format: date-time } } } }
+        cta_clicks: { type: array, items: { type: object, properties: { key: { type: string }, at: { type: string, format: date-time }, offset: { type: string } } } }
+        score: { type: object, description: 'score, tier, next_step, reasons, signals, weights_version, lang (as in the call list)' }
+        mail: { type: object, description: 'emails_enabled, notify, unsubscribed, suppressed, confirmation_sent, outbox [{kind, status, send_at, sent_at, last_error}], followup (draft or null)' }
+        other_registrations: { type: array, items: { type: object, properties: { registration_id: { type: string, format: uuid }, webinar_id: { type: string, format: uuid }, webinar_title: { type: string }, starts_at: { type: string, format: date-time }, attended: { type: boolean } } } }
+    FollowupDraft:
+      type: object
+      required: [id, registration_id, webinar_id, subject, body, status, drafted_by, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        registration_id: { type: string, format: uuid }
+        webinar_id: { type: string, format: uuid }
+        subject: { type: string }
+        body: { type: string }
+        status: { type: string, enum: [draft, approved, queued, sent, skipped] }
+        skip_reason: { type: ['string', 'null'], description: 'Why it was skipped: notify_off, unsubscribed, suppressed, emails_disabled, stale, ...' }
+        drafted_by: { type: string, description: API key id, or session (host app) }
+        approved_by: { type: ['string', 'null'] }
+        approved_at: { type: ['string', 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    # <<< wp3 schemas
+    # >>> wp4 schemas
+    WebhookEvent:
+      type: string
+      enum: [registration.created, webinar.live, webinar.ended, cta.clicked, chat.message, poll.answered, followup.sent]
+    WebhookCreate:
+      type: object
+      additionalProperties: false
+      required: [url, events]
+      properties:
+        url: { type: string, maxLength: 500, examples: ['https://hooks.example.com/webinarclose'] }
+        events: { type: array, minItems: 1, uniqueItems: true, items: { $ref: '#/components/schemas/WebhookEvent' } }
+        description: { type: string, maxLength: 200 }
+    Webhook:
+      type: object
+      required: [id, url, events, description, active, disabled_at, consecutive_failures, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        url: { type: string }
+        events: { type: array, items: { $ref: '#/components/schemas/WebhookEvent' } }
+        description: { type: [string, 'null'] }
+        active: { type: boolean }
+        disabled_at: { type: [string, 'null'], format: date-time, description: Set when 20 deliveries in a row failed; nothing is sent any more }
+        consecutive_failures: { type: integer, description: Failed deliveries in a row (reset by a delivered one) }
+        created_at: { type: string, format: date-time }
+        url_redacted: { type: boolean, description: 'Only in list_webhooks below admin scope: true, and url is only the origin' }
+    WebhookWithDeliveries:
+      allOf:
+        - { $ref: '#/components/schemas/Webhook' }
+        - type: object
+          required: [recent_deliveries]
+          properties:
+            recent_deliveries: { type: array, maxItems: 10, items: { $ref: '#/components/schemas/WebhookDelivery' } }
+    WebhookDelivery:
+      type: object
+      required: [id, event_id, event_type, status, attempts, next_attempt_at, last_status, last_error, delivered_at, created_at]
+      properties:
+        id: { type: string, description: Delivery id, also sent as the Webinarclose-Delivery header }
+        event_id: { type: string, description: 'The event; its payload id is evt_<event_id>' }
+        event_type: { $ref: '#/components/schemas/WebhookEvent' }
+        status: { type: string, enum: [pending, delivered, failed] }
+        attempts: { type: integer, maximum: 8 }
+        next_attempt_at: { type: [string, 'null'], format: date-time, description: Next try while pending }
+        last_status: { type: [integer, 'null'], description: HTTP status of the last attempt (null when no answer) }
+        last_error: { type: [string, 'null'] }
+        delivered_at: { type: [string, 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
+    # <<< wp4 schemas
+    # >>> wp5 schemas
+    OAuthConnection:
+      type: object
+      required: [client_id, name, client_uri, scope, modes, grants, connected_at, last_used_at]
+      properties:
+        client_id: { type: string, description: 'Public OAuth client id (wcc_...)' }
+        name: { type: string, description: 'client_name from registration, chosen by the app' }
+        client_uri: { type: [string, 'null'], format: uri }
+        scope: { type: string, enum: [read, write, admin], description: Highest scope among the active grants }
+        modes: { type: array, items: { type: string, enum: [live, test] } }
+        grants: { type: integer, description: Active grants (one per consent) }
+        connected_at: { type: string, format: date-time, description: When the oldest active grant was first given }
+        last_used_at: { type: [string, 'null'], format: date-time, description: Last /v1 or /mcp call with a key of this app }
+    # <<< wp5 schemas
