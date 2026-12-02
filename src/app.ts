@@ -7,12 +7,12 @@ import { z } from 'zod';
 import { AccessToken, EgressClient, RoomServiceClient, WebhookReceiver } from 'livekit-server-sdk';
 import type { Sql } from './db.js';
 import { hashKey } from './keys.js';
-import { err, errorLog, internalKeyMode, internalTenant, parseBody, type Env } from './http.js';
+import { err, errorLog, internalAgent, internalKeyMode, internalTenant, parseBody, type Env } from './http.js';
 import type { Actor, Scope } from './scopes.js';
 import { registerBilling } from './billing.js';
 import { registerEmbed } from './embed.js';
 import type { StripeClient, StripeConfig } from './stripe.js';
-import { rescheduleReminders, resendSender, type MailConfig, type SendMail } from './mail.js';
+import { rescheduleReminders, resendReceiver, resendSender, type FetchReceived, type MailConfig, type SendMail } from './mail.js';
 import { pageSchema, resolveFields, validateAnswers, type WebinarRow } from './page.js';
 import { registerRemoteMcp } from './mcp/http.js';
 import { registerApiKeys } from './api-keys.js';
@@ -26,6 +26,7 @@ import { apiRoot, notFoundResponse } from './errors.js';
 import { gdprWrite, registerGdpr } from './gdpr.js';
 import { PII_KEYS } from './retention.js';
 import { registerAgentic, type AgenticCtx } from './agentic.js';
+import type { AgentConfig } from './agent.js';
 import { registerAgentSafety } from './safety.js';
 import { dryRunEgress, dryRunFetch, dryRunRooms, dryRunSend, dryRunSql, dryRunStorage } from './dryrun.js';
 import {
@@ -52,7 +53,9 @@ export interface Config {
   maxConcurrentViewers?: number; // viewers on this server at once, over all webinars (WC_MAX_CONCURRENT_VIEWERS), default 750 (8 vCPU, 16 GB)
   planMaxViewers?: Record<Plan, number>; // max_viewers allowed per plan (WC_PLAN_MAX_VIEWERS), default PLAN_MAX_VIEWERS
   healthToken?: string; // bearer token for GET /health/deep; unset = the route answers 404
-  resendWebhookSecret?: string; // Svix secret of the Resend webhook (bounces, complaints); /resend/webhook answers 503 without it
+  resendWebhookSecret?: string; // Svix secret of the Resend webhook (bounces, complaints, received mail); /resend/webhook answers 503 without it
+  supportForwardTo?: string; // WC_SUPPORT_FORWARD_TO: inbound support mail is forwarded here; unset = stored only
+  agent?: AgentConfig; // dashboard agent (src/agent.ts): WC_AGENT_KEY_SECRET, platform key, budget; unset = BYOK cannot be saved, no platform mode
   storage?: StorageConfig; // S3-compatible bucket for recordings (WC_S3_*); recording and upload answer 503 without it
 }
 
@@ -65,6 +68,7 @@ export interface Deps {
   egress?: Egress;
   storage?: Storage;
   send?: SendMail; // replay test mails; the outbox worker has its own sender
+  fetchReceived?: FetchReceived; // Resend Receiving API (support inbox); tests inject a mock
   now?: () => Date;
   statfs?: (path: string) => Promise<{ bavail: number; blocks: number; bsize: number }>; // disk free for /health/deep
   exportBatch?: number; // GET /v1/tenant/export page size (tests use a small one)
@@ -142,6 +146,10 @@ const updateWebinar = z.object({
   .refine((b) => Object.keys(b).length > 0, 'give at least one of title, starts_at, duration_min, max_viewers, emails_enabled, link_delivery, record');
 /** email_only with mails off would leave a registrant without any way to get their link. */
 const deadEnd = (w: { emails_enabled: boolean; link_delivery: string }) => w.link_delivery === 'email_only' && !w.emails_enabled;
+const duplicateWebinar = z.object({
+  starts_at: z.iso.datetime({ offset: true }), title: webinarFields.shape.title.optional(),
+  duration_min: z.number().int().min(1).max(24 * 60).optional(), slug: z.string().regex(SLUG).optional(),
+}).strict();
 const listWebinarsQuery = z.object({
   status: z.enum(['scheduled', 'live', 'ended']).optional(),
   from: z.iso.datetime({ offset: true }).optional(), // starts_at >= from
@@ -235,11 +243,13 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
     const inProcess = internalTenant(c.env); // host app session, see src/host.ts
     if (inProcess) {
       // Same gates as a key below. The mode is the session's (Session.keyMode): the login key's mode, or live for a
-      // magic link or claim. DELETE /v1/tenant is not in the host PROXY, so a session never reaches it.
+      // magic link or claim. DELETE /v1/tenant is not in the host PROXY; only Settings > Privacy calls it, behind a typed
+      // DELETE and a login of at most 15 minutes ago (src/host.ts).
       [row] = await sql<Row[]>`
         select id as tenant_id, billing_status, past_due_since, deletion_requested_at from tenants where id = ${inProcess}`;
       if (!row) return err(c, 401, 'unauthorized', 'Unknown tenant');
       row.mode = internalKeyMode(c.env);
+      if (internalAgent(c.env)) who = { keyId: null, scope: 'write', actor: 'agent', oauthClientId: null };
     } else {
       const key = c.req.header('Authorization')?.match(/^Bearer (wc_(?:live|test)_\S+)$/)?.[1];
       if (!key) return err(c, 401, 'unauthorized', 'Missing or malformed API key');
@@ -316,11 +326,14 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
     const cap = await viewerLimit(c.var.tenantId);
     if (b.max_viewers > cap.limit) return tooManyViewers(c, b.max_viewers, cap);
     const od = b.on_demand === true;
+    // Settings > General and Email: account defaults for new webinars. Fields given in the request win.
+    const [d] = await sql<{ page_defaults: Record<string, unknown>; mail_schedule: unknown }[]>`select page_defaults, mail_schedule from tenants where id = ${c.var.tenantId}`;
+    const pageIn = { ...(d?.page_defaults ?? {}), ...(b.page ?? {}) };
     try {
       const [w] = await sql`
-        insert into webinars (tenant_id, title, starts_at, duration_min, max_viewers, slug, emails_enabled, link_delivery, page, record, kind, status, ended_at)
-        values (${c.var.tenantId}, ${b.title}, ${b.starts_at ?? now()}, ${b.duration_min ?? 60}, ${b.max_viewers}, ${b.slug ?? makeSlug(b.title)}, ${b.emails_enabled ?? true}, ${b.link_delivery ?? 'instant'}, ${sql.json((b.page ?? {}) as never)},
-                ${od ? false : b.record ?? true}, ${od ? 'on_demand' : 'live'}, ${od ? 'ended' : 'scheduled'}, ${od ? now() : null})
+        insert into webinars (tenant_id, title, starts_at, duration_min, max_viewers, slug, emails_enabled, link_delivery, page, record, kind, status, ended_at, mail_schedule)
+        values (${c.var.tenantId}, ${b.title}, ${b.starts_at ?? now()}, ${b.duration_min ?? 60}, ${b.max_viewers}, ${b.slug ?? makeSlug(b.title)}, ${b.emails_enabled ?? true}, ${b.link_delivery ?? 'instant'}, ${sql.json(pageIn as never)},
+                ${od ? false : b.record ?? true}, ${od ? 'on_demand' : 'live'}, ${od ? 'ended' : 'scheduled'}, ${od ? now() : null}, ${sql.json((d?.mail_schedule ?? {}) as never)})
         returning *`;
       return c.json(w, 201);
     } catch (e) {
@@ -378,6 +391,34 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
       return rows;
     });
     return c.json(u);
+  });
+
+  // A copy with a new date: page, mail texts, mail timing and settings; no registrations, recordings or results.
+  // An on-demand source becomes a live webinar (a copy needs its own session). The replay deadline is a date of the
+  // old webinar, so it is not copied.
+  app.post('/v1/webinars/:id/duplicate', async (c) => {
+    const w = await getWebinar(c.var.tenantId, c.req.param('id')) as (WebinarRow & Record<string, unknown>) | undefined;
+    if (!w) return err(c, 404, 'not_found', 'Webinar not found');
+    const body = await parseBody(c, duplicateWebinar);
+    if (!body.ok) return body.res;
+    const b = body.data;
+    const cap = await viewerLimit(c.var.tenantId);
+    const maxViewers = Math.min(w.max_viewers, cap.limit); // after a downgrade the copy follows the current plan
+    const page = structuredClone(w.page) as Record<string, any>;
+    if (page.replay?.deadline_at) { delete page.replay.deadline_at; }
+    const title = b.title ?? w.title;
+    try {
+      const [u] = await sql`
+        insert into webinars (tenant_id, title, starts_at, duration_min, max_viewers, slug, emails_enabled, link_delivery, page, record, kind, status, mail_schedule)
+        values (${c.var.tenantId}, ${title}, ${b.starts_at}, ${b.duration_min ?? w.duration_min}, ${maxViewers}, ${b.slug ?? makeSlug(title)},
+                ${w.emails_enabled as boolean}, ${w.link_delivery as string}, ${sql.json(page as never)}, ${w.kind === 'on_demand' ? true : w.record as boolean},
+                'live', 'scheduled', ${sql.json((w.mail_schedule ?? {}) as never)})
+        returning *`;
+      return c.json(u, 201);
+    } catch (e) {
+      if (isUniqueViolation(e)) return err(c, 409, 'slug_taken', 'This slug is already in use');
+      throw e;
+    }
   });
 
   app.post('/v1/webinars/:id/registrations', async (c) => {
@@ -448,7 +489,7 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
     const w = await getWebinar(tenantId, c.req.param('id'));
     if (!w) return err(c, 404, 'not_found', 'Webinar not found');
     // Open sessions count up to now.
-    const rows = await sql<{ seconds_watched: number }[]>`
+    const rows = await sql<{ seconds_watched: number; sessions: number }[]>`
       select r.id as registration_id, r.email, r.name,
              coalesce(sum(coalesce(a.seconds, extract(epoch from now() - a.joined_at)::int)), 0)::int as seconds_watched,
              count(a.id)::int as sessions,
@@ -462,7 +503,8 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
     return c.json({
       webinar_id: w.id,
       registered: rows.length,
-      attended: rows.filter((r) => r.seconds_watched > 0).length,
+      // Attended = joined the live room at least once (like the funnel's joined step and ?attended=true), even for 0 s.
+      attended: rows.filter((r) => r.sessions > 0).length,
       attendees: rows,
     });
   });
@@ -470,7 +512,10 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
   registerApiKeys(app, sql);
   registerHostApp(app, sql, cfg, { ...deps, storage });
   registerBilling(app, sql, cfg, deps);
-  registerResendWebhook(app, sql, cfg.resendWebhookSecret, deps.now ?? (() => new Date()));
+  // Same endpoint for received mail: Resend signs every event of an endpoint with one secret, so one verified route serves them all.
+  registerResendWebhook(app, sql, cfg.resendWebhookSecret, deps.now ?? (() => new Date()), {
+    fetchReceived: deps.fetchReceived ?? (cfg.mail ? resendReceiver(cfg.mail) : undefined), forwardTo: cfg.supportForwardTo,
+  });
   registerEmbed(app, sql, cfg, deps);
   registerFunnel(app, sql, cfg, deps);
   registerGdpr(app, sql, cfg, { ...deps, storage });

@@ -21,6 +21,13 @@ export const internalTenant = (env: unknown): string | undefined => {
   const v = env && typeof env === 'object' ? (env as Record<symbol, unknown>)[INTERNAL_TENANT] : undefined;
   return typeof v === 'string' ? v : undefined;
 };
+/**
+ * The dashboard agent (src/agent.ts) next to the tenant (same Symbol rule): the call runs with scope write and actor
+ * 'agent' instead of the host session's admin, so the agent can never mint keys, webhooks or approve follow-ups.
+ */
+export const INTERNAL_AGENT = Symbol('wc.internalAgent');
+export const internalAgent = (env: unknown): boolean =>
+  !!env && typeof env === 'object' && (env as Record<symbol, unknown>)[INTERNAL_AGENT] === true;
 /** The session's key mode next to the tenant (same Symbol rule): 'live' only when the env says so, else 'test'. */
 export const INTERNAL_KEY_MODE = Symbol('wc.internalKeyMode');
 export const internalKeyMode = (env: unknown): 'live' | 'test' =>

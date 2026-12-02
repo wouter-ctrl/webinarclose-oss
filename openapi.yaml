@@ -87,6 +87,32 @@ paths:
         '400': { $ref: '#/components/responses/Invalid' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
+  /v1/webinars/{id}/duplicate:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    post:
+      operationId: duplicate_webinar
+      summary: Copy a webinar to a new date
+      description: 'Same registration page, mail texts, mail timing and settings (emails_enabled, link_delivery, record, max_viewers capped by the current plan); no registrations, recordings or results. The copy is a scheduled live webinar with a new slug. The replay deadline of the source is not copied. Scope write.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [starts_at]
+              properties:
+                starts_at: { type: string, format: date-time }
+                title: { type: string, minLength: 1, maxLength: 200 }
+                duration_min: { type: integer, minimum: 1, maximum: 1440 }
+                slug: { type: string }
+      responses:
+        '201': { description: The new webinar, content: { application/json: { schema: { $ref: '#/components/schemas/Webinar' } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`slug_taken`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
   /v1/webinars/{id}:
     parameters: [{ $ref: '#/components/parameters/WebinarId' }]
     get:
@@ -405,7 +431,7 @@ paths:
     get:
       operationId: get_account
       summary: Account summary (plan, billing, badge, assistant name, embed settings, caps, the calling key)
-      description: '`key` is the credential of this call: its id (null for a host app session), scope (read, write or admin), mode and actor (key, session, oauth).'
+      description: '`key` is the credential of this call: its id (null for a host app session), scope (read, write or admin), mode and actor (key, session, oauth, agent).'
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Account' } } } }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -436,11 +462,16 @@ paths:
         '409': { $ref: '#/components/responses/WebinarLive' }
     patch:
       operationId: update_account
-      summary: Change account settings (badge, assistant name, allowed origins). Admin scope.
+      summary: Change account settings (badge, assistant name, allowed origins, company name, mail sender, defaults). Admin scope.
       description: |
         Give at least one field. The badge is always on for starter and for tenants without a paid plan. Pro, business and scale
         can set `hide_badge` to true; on starter that returns 403 `plan_required`. `assistant_name` labels AI messages in
         the live chat (null resets it to "Assistant"). `allowed_origins` replaces the list like PUT /v1/embed.
+        Settings: `name` (company name in mails and pages), `mail_from_name` (display name in From; the sending address
+        is always Webinarclose's), `mail_reply_to` (Reply-To of registrant mails; default the account email),
+        `mail_footer` (plain text under every registrant mail), `mail_schedule` (reminder timing copied into new
+        webinars) and `page_defaults` (logo_url, brand_color, language, timezone copied into new webinar pages).
+        Header values are one line: control characters are refused. null resets a setting.
         Answers `hide_badge` and `badge`, plus each other field you sent with its new value.
       requestBody:
         required: true
@@ -454,6 +485,19 @@ paths:
                 hide_badge: { type: boolean }
                 assistant_name: { type: [string, 'null'], minLength: 1, maxLength: 40 }
                 allowed_origins: { type: array, maxItems: 20, items: { type: string, examples: ['https://www.example.com'] } }
+                name: { type: string, minLength: 1, maxLength: 100 }
+                mail_from_name: { type: [string, 'null'], minLength: 1, maxLength: 60, description: 'No control characters and no < > " @ \\' }
+                mail_reply_to: { type: [string, 'null'], format: email, maxLength: 254 }
+                mail_footer: { type: [string, 'null'], minLength: 1, maxLength: 500 }
+                mail_schedule: { oneOf: [{ $ref: '#/components/schemas/MailSchedule' }, { type: 'null' }] }
+                page_defaults:
+                  type: [object, 'null']
+                  additionalProperties: false
+                  properties:
+                    logo_url: { type: string, format: uri }
+                    brand_color: { type: string, pattern: '^#[0-9a-fA-F]{6}$' }
+                    language: { type: string, enum: [en, nl] }
+                    timezone: { type: string, examples: [Europe/Amsterdam] }
       responses:
         '200':
           description: OK
@@ -591,7 +635,31 @@ paths:
                   refunded_at: { type: [string, 'null'], format: date-time }
                   refundable_until: { type: [string, 'null'], format: date-time, description: paid_at + 14 days }
                   refund: { type: string, enum: [eligible, window_expired, not_active, not_stripe_tenant] }
+                  agent_plan: { type: string, enum: [none, included], description: 'included: the Webinarclose AI add-on is on the subscription' }
+                  agent_addon_available: { type: boolean, description: The add-on can be switched with POST /v1/billing/agent-addon (Stripe tenant, add-on configured on this server) }
         '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/billing/agent-addon:
+    post:
+      operationId: setAgentAddon
+      summary: Turn the Webinarclose AI add-on (EUR 9 per month excl. VAT) on or off
+      description: |
+        Adds or removes the agent add-on item on the tenant's existing Stripe subscription. Adding charges the rest of
+        the current period at once (prorated) and is refused when that payment fails; it needs an active or trialing
+        subscription. Removing stops Webinarclose AI at once, without a credit for the rest of the period. Calling it
+        with the current state changes nothing. Needs scope admin.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [enabled], additionalProperties: false, properties: { enabled: { type: boolean } } } } }
+      responses:
+        '200':
+          description: The add-on state after the call
+          content: { application/json: { schema: { type: object, required: [agent_plan], properties: { agent_plan: { type: string, enum: [none, included] } } } } }
+        '400': { description: '`invalid_request`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { description: '`not_stripe_tenant`, `billing_not_active` (adding needs an active subscription) or `payment_failed` (nothing was added)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '502': { description: Stripe call failed, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: '`billing_not_configured` or `addon_unavailable` (no add-on price on this server)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
   /v1/billing/portal:
     post:
@@ -642,7 +710,7 @@ paths:
       description: |
         Two ways in. JSON (for API clients) answers 201 with `checkout_url`; its body is not strict, unknown
         fields are ignored. A plain HTML form post (`application/x-www-form-urlencoded`, what a plan button on a pricing page
-        sends) must contain exactly one `plan` and nothing else: a repeated `plan`, an `email`
+        sends) must contain exactly one `plan` (and optionally `agent=1`) and nothing else: a repeated `plan`, an `email`
         or any other field is a 400. The form path answers 303 to Stripe Checkout, and on an error a small HTML
         page (English and Dutch) with the same status instead of JSON.
         Any other content type, including `multipart/form-data`, is read as JSON. Bodies over 64 KB get 413.
@@ -659,6 +727,7 @@ paths:
               properties:
                 plan: { type: string, enum: [starter, pro, business] }
                 email: { type: string, format: email, description: Prefills the email on the Stripe Checkout page }
+                agent_addon: { type: boolean, description: 'Also buy the Webinarclose AI add-on (EUR 9 per month excl. VAT) on the same subscription; 503 `addon_unavailable` when this server has no add-on price' }
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -666,6 +735,7 @@ paths:
               additionalProperties: false
               properties:
                 plan: { type: string, enum: [starter, pro, business], description: Exactly once; a repeated key is a 400 }
+                agent: { type: string, enum: ['1'], description: Optional; also buy the Webinarclose AI add-on }
       responses:
         '201':
           description: JSON request; redirect the buyer to checkout_url
@@ -738,11 +808,11 @@ paths:
       summary: Stripe webhook (not for API clients)
       description: |
         Verified with the endpoint secret (`Stripe-Signature`, 5 minute tolerance). checkout.session.completed
-        for a paid (or 100% discounted, no_payment_required) EUR subscription whose single line item is the
-        plan's configured price id creates an account plus an API key (wc_test_ with a sk_test_ Stripe key, else wc_live_);
+        for a paid (or 100% discounted, no_payment_required) EUR subscription whose line items are the
+        plan's configured price id, optionally plus the agent add-on price (then agent_plan = included), creates an account plus an API key (wc_test_ with a sk_test_ Stripe key, else wc_live_);
         the line items are read from Stripe, a failure there answers 502 so Stripe retries.
         customer.subscription.deleted marks the account canceled; its keys keep working read-only (writes 402), so it can export.
-        customer.subscription.updated applies the status (active, trialing, past_due, unpaid, canceled; paused counts as unpaid) and the plan
+        customer.subscription.updated (and .created) sets agent_plan from the add-on item and applies the status (active, trialing, past_due, unpaid, canceled; paused counts as unpaid) and the plan
         (by price id; an unknown price sets starter and is logged as billing_unknown_price); invoice.payment_failed sets past_due (7 day grace from the first failure); invoice.paid sets
         past_due or unpaid back to active. Lifecycle events older than the last one applied are ignored, and refunded
         or canceled accounts are never revived. Retries are ignored.
@@ -1427,7 +1497,7 @@ paths:
     patch:
       operationId: update_email_texts
       summary: Change registrant email texts
-      description: 'Per kind an object {subject?, intro?}: a string overrides, null resets that field to the default; a kind set to null resets both. Stored in page.mail and validated like PATCH /v1/webinars/{id}/page (subject one line, max 200; intro max 1000; only known merge fields). Strict. Scope write.'
+      description: 'Per kind an object {subject?, intro?}: a string overrides, null resets that field to the default; a kind set to null resets texts and timing. Texts are stored in page.mail and validated like PATCH /v1/webinars/{id}/page (subject one line, max 200; intro max 1000; only known merge fields). Reminders also take enabled and offset_minutes (minutes before the start, -10080 to -5), live takes enabled; the confirmation is always sent. Timing is stored in mail_schedule and queued reminders follow at once; it can only change while the webinar is scheduled (409 webinar_started). A reminder at another time than 24 h or 1 h before gets a neutral default text ("Coming up"). Strict. Scope write.'
       requestBody:
         required: true
         content:
@@ -1438,15 +1508,16 @@ paths:
               minProperties: 1
               properties:
                 confirmation: { $ref: '#/components/schemas/EmailTextPatch' }
-                reminder_24h: { $ref: '#/components/schemas/EmailTextPatch' }
-                reminder_1h: { $ref: '#/components/schemas/EmailTextPatch' }
-                live: { $ref: '#/components/schemas/EmailTextPatch' }
+                reminder_24h: { $ref: '#/components/schemas/EmailReminderPatch' }
+                reminder_1h: { $ref: '#/components/schemas/EmailReminderPatch' }
+                live: { $ref: '#/components/schemas/EmailLivePatch' }
       responses:
         '200': { description: The texts after the change, content: { application/json: { schema: { $ref: '#/components/schemas/EmailTexts' } } } }
         '400': { $ref: '#/components/responses/Invalid' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '402': { $ref: '#/components/responses/BillingInactive' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: '`webinar_started`: mail timing can only change before the start', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
   /v1/webinars/{id}/emails/test:
     parameters: [{ $ref: '#/components/parameters/WebinarId' }]
     post:
@@ -2070,6 +2141,7 @@ components:
         slug: { type: string }
         page: { $ref: '#/components/schemas/Page' }
         emails_enabled: { type: boolean }
+        mail_schedule: { type: object, description: "Per-mail on/off and timing as stored ({} = default: 24 h, 1 h and at the start; see GET /v1/webinars/{id}/emails for the effective schedule)" }
         link_delivery: { type: string, enum: [instant, email_only] }
         paused_at: { type: [string, 'null'], format: date-time, description: 'Live, but the host is away since this time (room closed or no host in it). Viewers see "The host will be right back". Cleared when a host joins; after 30 minutes the webinar ends.' }
         host_track_at: { type: [string, 'null'], format: date-time, description: 'Last time the host was seen publishing video' }
@@ -2332,7 +2404,7 @@ components:
       properties:
         id: { type: string, description: Increasing number as a string }
         created_at: { type: string, format: date-time }
-        actor: { type: string, enum: [key, session, oauth], description: 'key: an API key; session: the host app; oauth: a key of an OAuth connection' }
+        actor: { type: string, enum: [key, session, oauth, agent], description: 'key: an API key; session: the host app; oauth: a key of an OAuth connection; agent: the dashboard agent (scope write)' }
         key_id: { type: [string, 'null'], format: uuid }
         oauth_client_id: { type: [string, 'null'], format: uuid }
         session_via: { type: [string, 'null'], enum: [host_app, null] }
@@ -2377,6 +2449,11 @@ components:
         badge: { type: boolean }
         can_hide_badge: { type: boolean }
         assistant_name: { type: [string, 'null'], description: null = "Assistant" }
+        mail_from_name: { type: [string, 'null'], description: Display name in From of registrant mails; null = Webinarclose }
+        mail_reply_to: { type: [string, 'null'], description: Reply-To of registrant mails; null = the account email }
+        mail_footer: { type: [string, 'null'] }
+        mail_schedule: { type: object, description: 'Effective default timing for new webinars: per kind {enabled, offset_minutes}' }
+        page_defaults: { type: object, description: 'logo_url, brand_color, language, timezone copied into new webinar pages' }
         publishable_key: { type: string }
         allowed_origins: { type: array, items: { type: string } }
         caps:
@@ -2394,7 +2471,7 @@ components:
             id: { type: [string, 'null'], format: uuid }
             scope: { type: string, enum: [read, write, admin] }
             mode: { type: string, enum: [live, test] }
-            actor: { type: string, enum: [key, session, oauth] }
+            actor: { type: string, enum: [key, session, oauth, agent] }
     Health:
       type: object
       required: [ok, at, checks, live]
@@ -2513,6 +2590,31 @@ components:
       properties:
         subject: { type: ['string', 'null'], maxLength: 200, description: 'One line; null = default' }
         intro: { type: ['string', 'null'], maxLength: 1000, description: 'null = default' }
+    EmailReminderPatch:
+      type: ['object', 'null']
+      additionalProperties: false
+      description: null resets texts and timing of this reminder to the defaults
+      properties:
+        subject: { type: ['string', 'null'], maxLength: 200, description: 'One line; null = default' }
+        intro: { type: ['string', 'null'], maxLength: 1000, description: 'null = default' }
+        enabled: { type: boolean, description: 'false: not sent; queued ones are skipped and come back when switched on again' }
+        offset_minutes: { type: integer, minimum: -10080, maximum: -5, description: 'Minutes before the start (7 days to 5 minutes). Only before the webinar starts.' }
+    EmailLivePatch:
+      type: ['object', 'null']
+      additionalProperties: false
+      description: The live mail always goes at the start; it can be switched off
+      properties:
+        subject: { type: ['string', 'null'], maxLength: 200, description: 'One line; null = default' }
+        intro: { type: ['string', 'null'], maxLength: 1000, description: 'null = default' }
+        enabled: { type: boolean }
+    MailSchedule:
+      type: object
+      additionalProperties: false
+      description: 'Per reminder kind; a kind left out uses the default (reminder_24h -1440, reminder_1h -60, live at the start, all on)'
+      properties:
+        reminder_24h: { type: object, additionalProperties: false, properties: { enabled: { type: boolean }, offset_minutes: { type: integer, minimum: -10080, maximum: -5 } } }
+        reminder_1h: { type: object, additionalProperties: false, properties: { enabled: { type: boolean }, offset_minutes: { type: integer, minimum: -10080, maximum: -5 } } }
+        live: { type: object, additionalProperties: false, properties: { enabled: { type: boolean } } }
     EmailText:
       type: object
       required: [effective, default, overridden, preview]
@@ -2541,7 +2643,10 @@ components:
                 properties:
                   when: { type: string, enum: [on_registration, before_start, at_start] }
                   offset_minutes: { type: ['integer', 'null'] }
-                  scheduled_at: { type: ['string', 'null'], format: date-time }
+                  enabled: { type: boolean, description: 'false = switched off; the confirmation is always true' }
+                  can_disable: { type: boolean }
+                  can_retime: { type: boolean }
+                  scheduled_at: { type: ['string', 'null'], format: date-time, description: 'null for the confirmation and for a mail that is off' }
               subject: { $ref: '#/components/schemas/EmailText' }
               intro: { $ref: '#/components/schemas/EmailText' }
     ScoredLead:

@@ -34,8 +34,8 @@ export const ERROR_CODES = [
   'poll_open', 'already_sent', 'no_account_email', 'conflict', 'limit_reached',
   'oauth_not_allowed', 'live_key_required', 'webinar_live', 'webinar_full', 'server_full', 'poll_closed',
   'payload_too_large', 'livekit_unavailable', 'registration_not_found', 'slug_taken', 'plan_required',
-  'export_in_progress', 'not_stripe_tenant', 'refund_needs_review', 'billing_not_configured', 'stripe_error',
-  'internal_error', 'not_ended',
+  'export_in_progress', 'not_stripe_tenant', 'refund_needs_review', 'billing_not_configured', 'stripe_error', 'addon_unavailable', 'billing_not_active', 'payment_failed',
+  'internal_error', 'not_ended', 'webinar_started',
   'not_ready', 'recording_expired', 'storage_not_configured', 'storage_error', 'egress_failed', 'processing', 'recording',
   'already_recording', 'no_recording', 'upload_missing', 'upload_mismatch', 'suppressed', 'mail_not_configured',
 ] as const;

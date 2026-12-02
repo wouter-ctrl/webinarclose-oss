@@ -33,6 +33,13 @@ describe('refund outbound guard', () => {
       .toEqual({ ok: true, charges: [ch('ch_1', 1905)], totalCents: 1905 }); // 1500 * 1.27
     expect(planRefund('business', [ch('ch_1', 4953)])).toMatchObject({ ok: true, totalCents: 4953 }); // 3900 * 1.27
   });
+  it('counts the agent add-on on the same invoice (plan + add-on, VAT included)', () => {
+    // Pro 15 + an add-on of 9 (test value; the real price is not set) at 27% VAT = 3048 cents.
+    expect(planRefund('pro', [ch('ch_1', 3048)])).toEqual({ ok: false, reason: 'charge_out_of_bounds' });
+    expect(planRefund('pro', [ch('ch_1', 3048)], 900)).toMatchObject({ ok: true, totalCents: 3048 });
+    expect(planRefund('pro', [ch('ch_1', 3049)], 900)).toEqual({ ok: false, reason: 'charge_out_of_bounds' });
+    expect(planRefund('pro', [ch('ch_1', 1905)], -5000)).toMatchObject({ ok: true }); // a bad add-on value never lowers the cap below the plan
+  });
   it('blocks anything it cannot explain', () => {
     expect(planRefund('starter', [])).toEqual({ ok: false, reason: 'no_charge' });
     expect(planRefund('starter', [ch('ch_1', 636)])).toEqual({ ok: false, reason: 'charge_out_of_bounds' });
@@ -48,12 +55,12 @@ describe('checkout validation', () => {
     customer: 'cus_1', subscription: 'sub_1', metadata: { plan: 'pro' },
   };
   const prices = { starter: 'price_starter', pro: 'price_pro', business: 'price_business', scale: 'price_scale' };
-  it('accepts a paid EUR subscription at the plan price', () => expect(checkCheckout(good, ['price_pro'], prices)).toEqual({ ok: true, plan: 'pro' }));
+  it('accepts a paid EUR subscription at the plan price', () => expect(checkCheckout(good, ['price_pro'], prices)).toEqual({ ok: true, plan: 'pro', agent: false }));
   // Promotion codes: the amount no longer matters, the price id does.
   it('accepts a partly discounted total', () =>
-    expect(checkCheckout({ ...good, amount_subtotal: 1500 }, ['price_pro'], prices)).toEqual({ ok: true, plan: 'pro' }));
+    expect(checkCheckout({ ...good, amount_subtotal: 1500 }, ['price_pro'], prices)).toEqual({ ok: true, plan: 'pro', agent: false }));
   it('accepts a 100% discount (no_payment_required)', () =>
-    expect(checkCheckout({ ...good, payment_status: 'no_payment_required', amount_subtotal: 1500 }, ['price_pro'], prices)).toEqual({ ok: true, plan: 'pro' }));
+    expect(checkCheckout({ ...good, payment_status: 'no_payment_required', amount_subtotal: 1500 }, ['price_pro'], prices)).toEqual({ ok: true, plan: 'pro', agent: false }));
   it.each([
     [['price_starter']], [[]], [['price_pro', 'price_pro']], [['price_someone_else']],
   ])('rejects line prices %o as price_mismatch', (lines) =>

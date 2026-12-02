@@ -17,6 +17,7 @@ export const TOOLS: readonly ToolDef[] = [
 export const REST_ONLY: Record<string, string> = {
   'POST /v1/webinars/:id/join': 'LiveKit credentials are for humans, not agents',
   'POST /v1/billing/refund': 'moves money',
+  'POST /v1/billing/agent-addon': 'moves money (adds a paid subscription item); the host does it in Settings, Billing',
   'DELETE /v1/tenant': 'irreversible account deletion',
   'GET /v1/tenant/export': 'bulk personal data file',
   'GET /v1/registrations/:id/export': 'bulk personal data file',

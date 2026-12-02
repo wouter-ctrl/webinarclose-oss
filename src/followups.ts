@@ -95,7 +95,7 @@ export function registerFollowups(app: Hono<Env>, ctx: AgenticCtx): void {
     const [d] = await sql<Draft[]>`select ${draftCols()} from followup_drafts d where d.registration_id = ${registrationId} and d.tenant_id = ${tenantId}`;
     return d;
   };
-  const who = (c: Context<Env>) => c.var.keyId ?? 'session';
+  const who = (c: Context<Env>) => c.var.keyId ?? (c.var.actor === 'agent' ? 'agent' : 'session');
 
   app.get('/v1/webinars/:id/call-list', async (c) => {
     const w = await webinarOf(c);

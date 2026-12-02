@@ -5,6 +5,9 @@ import { UUID } from './app.js';
 import { err, invalid, parseBody, type Env } from './http.js';
 import { mailCopyFor, type MailKind } from './mail-templates.js';
 import { MERGE_KEYS, merge, mergePage, mergeVars, type WebinarRow } from './page.js';
+import { applySchedule, copyKindOf, isScheduleKind, MAX_BEFORE, MIN_BEFORE, SCHEDULE_KINDS, sameTimeReminders, scheduleOf } from './mail-schedule.js';
+import { rescheduleReminders } from './mail.js';
+import type { Sql } from './db.js';
 
 /**
  * Registrant mail texts per webinar (PLAN.md section 2, owner WP3): GET/PATCH /v1/webinars/:id/emails read and write
@@ -14,13 +17,21 @@ import { MERGE_KEYS, merge, mergePage, mergeVars, type WebinarRow } from './page
  */
 
 export const MAIL_KINDS = ['confirmation', 'reminder_24h', 'reminder_1h', 'live'] as const satisfies readonly MailKind[];
-/** Minutes relative to the webinar start; null = right after registration. Same schedule as src/mail.ts DUE. */
-const OFFSET_MIN: Record<(typeof MAIL_KINDS)[number], number | null> = { confirmation: null, reminder_24h: -24 * 60, reminder_1h: -60, live: 0 };
 export const TEST_MAILS_PER_HOUR = 10;
 
 type Webinar = WebinarRow & { emails_enabled: boolean };
-const textPatch = z.object({ subject: z.string().nullable().optional(), intro: z.string().nullable().optional() }).strict();
-const emailsPatch = z.object(Object.fromEntries(MAIL_KINDS.map((k) => [k, textPatch.nullable().optional()])) as Record<(typeof MAIL_KINDS)[number], z.ZodOptional<z.ZodNullable<typeof textPatch>>>)
+const TEXT_FIELDS = new Set(['subject', 'intro']);
+// Per kind: texts (all kinds), enabled (reminders and live; the confirmation is always sent), offset_minutes (reminders:
+// minutes before the start, -10080 to -5; live goes at the start). Bounds are checked by mailSchedule in src/mail-schedule.ts.
+const text = { subject: z.string().nullable().optional(), intro: z.string().nullable().optional() };
+const offset = z.number().int().min(-MAX_BEFORE, 'at most 7 days (10080 minutes) before the start').max(-MIN_BEFORE, 'at least 5 minutes before the start');
+const kindPatch = {
+  confirmation: z.object(text).strict(),
+  reminder_24h: z.object({ ...text, enabled: z.boolean().optional(), offset_minutes: offset.optional() }).strict(),
+  reminder_1h: z.object({ ...text, enabled: z.boolean().optional(), offset_minutes: offset.optional() }).strict(),
+  live: z.object({ ...text, enabled: z.boolean().optional() }).strict(),
+};
+const emailsPatch = z.object(Object.fromEntries(MAIL_KINDS.map((k) => [k, kindPatch[k].nullable().optional()])) as { [K in (typeof MAIL_KINDS)[number]]: z.ZodOptional<z.ZodNullable<(typeof kindPatch)[K]>> })
   .strict().refine((b) => Object.keys(b).length > 0, `give at least one of ${MAIL_KINDS.join(', ')}`);
 const testBody = z.object({ kind: z.enum(MAIL_KINDS) }).strict();
 
@@ -32,6 +43,7 @@ export function emailTexts(w: Webinar, host: string) {
     const effective = own ?? def;
     return { effective, default: def, overridden: own !== undefined, preview: merge(effective, vars) };
   };
+  const sched = scheduleOf(w.mail_schedule);
   return {
     webinar_id: w.id,
     language: w.page.language ?? 'en',
@@ -39,16 +51,20 @@ export function emailTexts(w: Webinar, host: string) {
     merge_fields: [...MERGE_KEYS, ...(w.page.fields ?? []).map((f) => f.key)],
     kinds: MAIL_KINDS.map((kind) => {
       const own = w.page.mail?.[kind];
-      const off = OFFSET_MIN[kind];
+      const slot = isScheduleKind(kind) ? sched[kind] : undefined;
+      const off = slot ? slot.offset_minutes : null;
+      const ck = copyKindOf(kind, w.mail_schedule) as (typeof MAIL_KINDS)[number] | 'reminder_custom';
       return {
         kind,
         send: {
           when: off === null ? 'on_registration' : off < 0 ? 'before_start' : 'at_start',
           offset_minutes: off,
-          scheduled_at: off === null ? null : new Date(w.starts_at.getTime() + off * 60_000).toISOString(),
+          enabled: slot ? slot.enabled : true, // the confirmation is always sent
+          can_disable: !!slot, can_retime: kind === 'reminder_24h' || kind === 'reminder_1h',
+          scheduled_at: off === null || !slot!.enabled ? null : new Date(w.starts_at.getTime() + off * 60_000).toISOString(),
         },
-        subject: field(own?.subject, t[`subject_${kind}`]),
-        intro: field(own?.intro, t[`intro_${kind}`]),
+        subject: field(own?.subject, t[`subject_${ck}`]),
+        intro: field(own?.intro, t[`intro_${ck}`]),
       };
     }),
   };
@@ -81,11 +97,31 @@ export function registerEmailsApi(app: Hono<Env>, ctx: AgenticCtx): void {
       if (!cur) return { missing: true as const };
       const out = applyMail(cur, body.data);
       if (!out.success) return { error: out.error };
-      const [u] = await tx<Webinar[]>`update webinars set page = ${tx.json(out.data as never)}
+      const timing: Record<string, Record<string, unknown> | null> = {};
+      for (const [k, v] of Object.entries(body.data)) {
+        if (!isScheduleKind(k) || v === undefined) continue;
+        const x = v === null ? null : Object.fromEntries(Object.entries(v).filter(([f]) => !TEXT_FIELDS.has(f)));
+        if (x === null || Object.keys(x).length) timing[k] = x;
+      }
+      // Only kinds whose effective timing really differs count (code review H1/H2): a text save, or a reset of a kind
+      // that had no own timing, never touches the outbox and works while the webinar is live.
+      const next = Object.keys(timing).length ? applySchedule(cur.mail_schedule, timing) : cur.mail_schedule;
+      const before = scheduleOf(cur.mail_schedule), after = scheduleOf(next);
+      const kinds = SCHEDULE_KINDS.filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
+      const changed = kinds.length > 0;
+      if (changed && cur.status !== 'scheduled') return { ended: true as const };
+      const clash = sameTimeReminders(after);
+      if (clash) return { clash };
+      const sched = changed ? next : cur.mail_schedule;
+      const [u] = await tx<Webinar[]>`update webinars set page = ${tx.json(out.data as never)}, mail_schedule = ${tx.json((sched ?? {}) as never)}
                                       where id = ${w.id} and tenant_id = ${c.var.tenantId} returning *`;
+      // Queued reminders follow the new schedule (off: skipped; other time: moved; on again: back), in this transaction.
+      if (changed) await rescheduleReminders(tx as unknown as Sql, c.var.tenantId, w.id, u!.starts_at, now(), kinds);
       return { row: u! };
     });
     if ('missing' in res) return err(c, 404, 'not_found', 'Webinar not found');
+    if ('ended' in res) return err(c, 409, 'webinar_started', 'Mail timing can only change before the webinar starts');
+    if ('clash' in res) return err(c, 400, 'invalid_request', res.clash!);
     if ('error' in res) return invalid(c, res.error!);
     return c.json(emailTexts(res.row, w.tenant_name));
   });
@@ -98,8 +134,9 @@ export function registerEmailsApi(app: Hono<Env>, ctx: AgenticCtx): void {
       if (p === null) { delete mail[kind]; continue; }
       const next = { ...mail[kind] };
       for (const [f, v] of Object.entries(p)) {
+        if (!TEXT_FIELDS.has(f)) continue; // enabled / offset_minutes go to mail_schedule
         if (v === null) delete next[f];
-        else if (v !== undefined) next[f] = v;
+        else if (typeof v === 'string') next[f] = v;
       }
       if (Object.keys(next).length) mail[kind] = next;
       else delete mail[kind];

@@ -109,6 +109,7 @@
     var input = form.querySelector('input'), button = form.querySelector('button'), empty = el.querySelector('.chat-empty');
     var pinEl = el.querySelector('.chat-pin'), pinBody = pinEl && pinEl.querySelector('.pin-body');
     var labels = { isHost: isHost, hideLabel: el.dataset.hide, hostLabel: el.dataset.host, aiLabel: el.dataset.ai };
+    var aiNotice = el.dataset.aiNotice; // shown once, above the first AI answer (EU AI Act art. 50)
     var last = 0;
 
     function post(path, body) {
@@ -122,6 +123,13 @@
       var li = document.createElement('li');
       li.setAttribute('data-key', m.id);
       if (m.role === 'assistant') li.className = 'assistant';
+      if (m.role === 'assistant' && aiNotice) {
+        var n = document.createElement('li');
+        n.className = 'chat-ai-notice';
+        n.textContent = aiNotice;
+        list.appendChild(n);
+        aiNotice = '';
+      }
       li.innerHTML = messageHtml({ key: m.id, name: m.name, text: m.text, role: m.role }, labels);
       list.appendChild(li);
       while (list.children.length > KEEP) list.removeChild(list.firstChild);

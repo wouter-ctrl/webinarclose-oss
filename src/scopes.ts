@@ -4,7 +4,7 @@
  */
 export const SCOPES = ['read', 'write', 'admin'] as const;
 export type Scope = (typeof SCOPES)[number];
-export type Actor = 'key' | 'session' | 'oauth';
+export type Actor = 'key' | 'session' | 'oauth' | 'agent';
 
 export const isScope = (v: unknown): v is Scope => typeof v === 'string' && (SCOPES as readonly string[]).includes(v);
 /** True when a caller with `have` may use something that needs `need`. */
@@ -22,6 +22,7 @@ export const ROUTE_SCOPES: Record<string, Scope> = {
   'POST /v1/webinars': 'write',
   'GET /v1/webinars/:id': 'read',
   'PATCH /v1/webinars/:id': 'write',
+  'POST /v1/webinars/:id/duplicate': 'write',
   'DELETE /v1/webinars/:id': 'write',
   'POST /v1/webinars/:id/join': 'write',
   'POST /v1/webinars/:id/end': 'write',
@@ -90,6 +91,7 @@ export const ROUTE_SCOPES: Record<string, Scope> = {
   'GET /v1/billing': 'read',
   'POST /v1/billing/portal': 'admin',
   'POST /v1/billing/refund': 'admin',
+  'POST /v1/billing/agent-addon': 'admin',
   // OAuth connections (WP5)
   'GET /v1/oauth/connections': 'admin',
   'DELETE /v1/oauth/connections/:client_id': 'admin',

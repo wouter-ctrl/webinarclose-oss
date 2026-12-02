@@ -122,6 +122,20 @@ describe('replay expired page and dates (design fixes 3, 4, 7)', () => {
     expect(site).toContain('href="https://acme.example"');
   });
 
+  it('names the organiser (header and line) and escapes it; the badge text has at least 4.5:1 contrast', () => {
+    const full = renderReplay(webinar({}, 'ended'), { kind: 'expired', until: new Date('2026-11-27T12:00:00Z') }, links, { scripts: [], host: 'Acme & $& Co' });
+    expect(full).toContain('<span class="name">Acme &amp; $&amp; Co</span>');
+    expect(full).toContain('<p>Organised by Acme &amp; $&amp; Co</p>');
+    const nl = renderReplay(webinar({ language: 'nl' }, 'ended'), { kind: 'expired', until: new Date('2026-11-27T12:00:00Z') }, links, { scripts: [], host: 'Acme' });
+    expect(nl).toContain('<p>Georganiseerd door Acme</p>');
+    expect(expired({})).not.toContain('Organised by');
+    // WCAG relative luminance of the footer colour on the white page.
+    const hex = /footer a\{color:#([0-9a-f]{6})/.exec(full)![1]!;
+    const lum = (h: string) => [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
+      .reduce((a, c, i) => a + c * [0.2126, 0.7152, 0.0722][i]!, 0);
+    expect(1.05 / (lum(hex) + 0.05)).toBeGreaterThanOrEqual(4.5);
+  });
+
   it('the date never breaks: a <time> element, nowrap in the CSS; h1 balanced, muted text pretty', () => {
     expect(expired({ language: 'nl' })).toContain('De opname was beschikbaar tot <time class="day" datetime="2026-11-27">27 november 2026</time>.');
     const full = renderReplay(webinar({}, 'ended'), { kind: 'expired', until: new Date('2026-11-27T12:00:00Z') }, links, { scripts: [] });

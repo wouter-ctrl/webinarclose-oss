@@ -107,6 +107,8 @@
       "expect": { "changes": [{ "field": "title", "from": "W", "to": "Better title" }] } },
     { "name": "move a webinar a week", "tool": "reschedule_webinar", "args": { "webinar_id": "{W}", "starts_at": "2030-12-08T15:00:00Z" }, "result": "ok",
       "expect": { "changes": [{ "field": "starts_at", "to": "2030-12-08T15:00:00Z" }] } },
+    { "name": "copy a webinar to a new date", "tool": "duplicate_webinar", "args": { "webinar_id": "{W}", "starts_at": "2031-01-14T15:00:00Z" }, "result": "ok",
+      "expect": { "data": { "status": "scheduled", "title": "W" } } },
     { "name": "a dry run of end_webinar needs no confirm and ends nothing", "steps": [
       { "tool": "end_webinar", "args": { "webinar_id": "{LIVE}", "dry_run": true }, "result": "ok", "expect": { "dry_run": true, "data": { "status": "ended" } } },
       { "tool": "get_webinar", "args": { "webinar_id": "{LIVE}" }, "result": "ok", "expect": { "data": { "status": "live" } } }

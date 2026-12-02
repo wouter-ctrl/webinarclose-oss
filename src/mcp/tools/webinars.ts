@@ -135,6 +135,25 @@ export const webinarTools: ToolDef[] = [
     run: async ({ webinar_id, starts_at }, ctx) => settings(await ctx.call<FullWebinar>({ id: webinar_id }, { body: { starts_at } })),
   }),
   defineTool({
+    name: 'duplicate_webinar',
+    title: 'Duplicate webinar',
+    group: 'Webinars',
+    description: 'Copy a webinar to a new date: same registration page, mail texts, mail timing and settings; no registrations, '
+      + 'recordings or results. The copy starts as scheduled with a new slug. Example: {"webinar_id":"...","starts_at":"2027-01-12T15:00:00Z"}. '
+      + 'Optional title, duration_min and slug.',
+    scope: 'write',
+    kind: 'write',
+    rest: 'POST /v1/webinars/:id/duplicate',
+    params: { id: 'webinar_id' },
+    inputSchema: {
+      webinar_id: webinarId, starts_at: isoWithOffset,
+      title: z.string().min(1).max(200).optional().describe('Title of the copy; default the same title'),
+      duration_min: z.number().int().min(1).max(1440).optional().describe('Length in minutes; default the same'),
+      slug: z.string().optional().describe('URL slug of the copy; default made from the title'),
+    },
+    run: async ({ webinar_id, ...body }, ctx) => settings(await ctx.call<FullWebinar>({ id: webinar_id }, { body })),
+  }),
+  defineTool({
     name: 'end_webinar',
     title: 'End webinar',
     group: 'Webinars',

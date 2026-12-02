@@ -69,6 +69,7 @@ const argsFor = (f: Fixture): Record<string, Record<string, unknown>> => ({
   create_webinar: { title: 'New one', starts_at: '2026-12-22T15:00:00Z', duration_min: 30, max_viewers: 10 },
   update_webinar: { webinar_id: f.w, title: 'Renamed' },
   reschedule_webinar: { webinar_id: f.w, starts_at: '2026-12-21T15:00:00Z' },
+  duplicate_webinar: { webinar_id: f.w, starts_at: '2026-12-28T15:00:00Z' },
   end_webinar: { webinar_id: f.w },
   delete_webinar: { webinar_id: f.w3 }, // a live webinar must be ended first
   get_page: { webinar_id: f.w },

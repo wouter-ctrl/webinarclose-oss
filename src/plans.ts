@@ -26,12 +26,15 @@ export const refundableUntil = (paidAt: Date) => new Date(paidAt.getTime() + REF
 export interface ChargeLike { id: string; amount: number; currency: string; paid: boolean; refunded: boolean; status: string }
 export type RefundGuard = { ok: true; charges: ChargeLike[]; totalCents: number } | { ok: false; reason: 'no_charge' | 'too_many_charges' | 'charge_out_of_bounds' };
 
-/** Outbound guard for refunds: only refund what this plan can plausibly have charged. */
-export function planRefund(plan: Plan, charges: ChargeLike[]): RefundGuard {
+/**
+ * Outbound guard for refunds: only refund what this plan can plausibly have charged. addonCents: the net price of
+ * add-on items on the same invoice (the agent add-on, STRIPE_AGENT_ADDON_CENTS), so plan + add-on still auto-refunds.
+ */
+export function planRefund(plan: Plan, charges: ChargeLike[], addonCents = 0): RefundGuard {
   const open = charges.filter((c) => c.paid && !c.refunded && c.status === 'succeeded');
   if (!open.length) return { ok: false, reason: 'no_charge' };
   if (open.length > MAX_AUTO_REFUND_CHARGES) return { ok: false, reason: 'too_many_charges' };
-  const max = Math.ceil(PLAN_PRICE_CENTS[plan] * MAX_TAX_FACTOR);
+  const max = Math.ceil((PLAN_PRICE_CENTS[plan] + Math.max(0, Math.floor(addonCents))) * MAX_TAX_FACTOR);
   if (open.some((c) => c.currency !== CURRENCY || !Number.isInteger(c.amount) || c.amount <= 0 || c.amount > max)) {
     return { ok: false, reason: 'charge_out_of_bounds' };
   }

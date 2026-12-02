@@ -14,7 +14,7 @@ const auditQuery = z.object({
 }).strict();
 
 type AuditRow = {
-  id: string; created_at: Date; actor: 'key' | 'session' | 'oauth'; api_key_id: string | null; oauth_client_id: string | null;
+  id: string; created_at: Date; actor: 'key' | 'session' | 'oauth' | 'agent'; api_key_id: string | null; oauth_client_id: string | null;
   session_via: string | null; tool: string | null; method: string; path: string; args_hash: string | null; status: number;
   dry_run: boolean; idempotent_replay: boolean; ip: string | null; event: OAuthEvent | null;
 };

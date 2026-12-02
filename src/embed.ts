@@ -16,6 +16,8 @@ import { enqueueRegistration, requeueConfirmation } from './mail.js';
 import { renderGonePage, renderUnsubscribePage } from './mail-templates.js';
 import { badgeOn, billingOk, canHideBadge, type Plan } from './plans.js';
 import { errorPage } from './errors.js';
+import { applySchedule, fromName, mailFooter, mailSchedule, replyTo, sameTimeReminders, scheduleOf } from './mail-schedule.js';
+import { pageDefaults } from './page.js';
 
 // Pinned livekit-client, served by us (no CDN that can be down or blocked by a corporate proxy).
 // Same bytes as npm livekit-client@2.25.0 dist/livekit-client.umd.js; SRI still guards the file. test/embed.test.ts checks the hash.
@@ -54,8 +56,15 @@ const tenantPatch = z.object({
   hide_badge: z.boolean(),
   assistant_name: z.string().trim().min(1).max(40).nullable(), // label of AI messages in the live chat; null = "Assistant"
   allowed_origins: z.array(origin).max(20), // same as PUT /v1/embed
+  // Settings (host app round 2). name: the company name in mails and pages. null resets a setting.
+  name: z.string().trim().min(1).max(100).refine((x) => !/[\u0000-\u001f\u007f]/.test(x), 'one line, no control characters'),
+  mail_from_name: fromName.nullable(), mail_reply_to: replyTo.nullable(), mail_footer: mailFooter.nullable(),
+  mail_schedule: mailSchedule.nullable(), // default for new webinars; null = 24 h, 1 h and at the start
+  page_defaults: pageDefaults.nullable(), // logo_url, brand_color, language, timezone for new webinars
 }).partial().strict()
-  .refine((b) => Object.keys(b).length > 0, 'give at least one of hide_badge, assistant_name, allowed_origins');
+  .refine((b) => Object.keys(b).length > 0, 'give at least one setting');
+/** Settings as GET /v1/tenant and PATCH /v1/tenant answer them. */
+export const TENANT_SETTINGS = ['name', 'mail_from_name', 'mail_reply_to', 'mail_footer', 'mail_schedule', 'page_defaults'] as const;
 const embedSettings = z.object({ allowed_origins: z.array(origin).max(20) }).strict();
 
 const publicRegistration = z.object({
@@ -220,13 +229,20 @@ export function registerEmbed(app: Hono<Env>, sql: Sql, cfg: Config, deps: { now
     const b = body.data;
     const [cur] = await sql<{ plan: Plan | null; hide_badge: boolean; assistant_name: string | null; allowed_origins: string[] }[]>`
       select plan, hide_badge, assistant_name, allowed_origins from tenants where id = ${c.var.tenantId}`;
+    const clash = b.mail_schedule ? sameTimeReminders(scheduleOf(b.mail_schedule)) : undefined;
+    if (clash) return err(c, 400, 'invalid_request', clash);
     if (b.hide_badge && !canHideBadge(cur!.plan)) return err(c, 403, 'plan_required', 'Hiding the Webinarclose badge needs the pro, business or scale plan');
     const origins = b.allowed_origins ? [...new Set(b.allowed_origins)] : cur!.allowed_origins;
-    const [t] = await sql<{ plan: Plan | null; hide_badge: boolean; assistant_name: string | null; allowed_origins: string[] }[]>`
+    const set = (k: (typeof TENANT_SETTINGS)[number]) => (b[k] === undefined ? sql`${sql(k)}` : sql`${b[k] === null ? null : typeof b[k] === 'object' ? sql.json(b[k] as never) : b[k] as string}`);
+    const [t] = await sql<({ plan: Plan | null; hide_badge: boolean; assistant_name: string | null; allowed_origins: string[] } & Record<string, unknown>)[]>`
       update tenants set hide_badge = ${b.hide_badge ?? cur!.hide_badge},
-        assistant_name = ${b.assistant_name === undefined ? cur!.assistant_name : b.assistant_name}, allowed_origins = ${origins}
-      where id = ${c.var.tenantId} returning plan, hide_badge, assistant_name, allowed_origins`;
+        assistant_name = ${b.assistant_name === undefined ? cur!.assistant_name : b.assistant_name}, allowed_origins = ${origins},
+        name = ${set('name')}, mail_from_name = ${set('mail_from_name')}, mail_reply_to = ${set('mail_reply_to')}, mail_footer = ${set('mail_footer')},
+        mail_schedule = ${b.mail_schedule === undefined ? sql`mail_schedule` : sql.json(applySchedule({}, b.mail_schedule ?? {}) as never)},
+        page_defaults = ${b.page_defaults === undefined ? sql`page_defaults` : sql.json((b.page_defaults ?? {}) as never)}
+      where id = ${c.var.tenantId} returning plan, hide_badge, assistant_name, allowed_origins, ${sql(TENANT_SETTINGS as unknown as string[])}`;
     return c.json({
+      ...Object.fromEntries(TENANT_SETTINGS.filter((k) => b[k] !== undefined).map((k) => [k, t![k]])),
       hide_badge: t!.hide_badge, badge: badgeOn(t!),
       ...(b.assistant_name !== undefined ? { assistant_name: t!.assistant_name } : {}),
       ...(b.allowed_origins ? { allowed_origins: t!.allowed_origins } : {}),

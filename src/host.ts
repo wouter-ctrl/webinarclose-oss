@@ -3,7 +3,7 @@ import { getCookie, setCookie } from 'hono/cookie';
 import { z } from 'zod';
 import type { Sql } from './db.js';
 import { err, INTERNAL_KEY_MODE, INTERNAL_TENANT, type Env } from './http.js';
-import { hashKey } from './keys.js';
+import { hashKey, unseal } from './keys.js';
 import { UUID, type Config } from './app.js';
 import { mediaOrigin, type Storage } from './storage.js';
 import { clientIpOf, limiter } from './embed.js';
@@ -11,14 +11,21 @@ import { enqueueAccountMail } from './mail.js';
 import { APP_LOGIN_STATUSES, billingOk, maxViewersFor } from './plans.js';
 import { mergePage, pagePatch, renderRegistrationPage, type WebinarRow } from './page.js';
 import { hostCopyFor } from './host-copy.js';
+import { MAIL_KINDS } from './emails-api.js';
+import { renderMail } from './mail-templates.js';
 import { takeOAuthReturn } from './oauth.js';
+import { SCHEDULE_KINDS, scheduleOf } from './mail-schedule.js';
+import { askPanelFor, pendingCount, registerAgentHost, type HostKit } from './agent-host.js';
+import { agentCard, platformWhere } from './agent-views.js';
+import { agentOf } from './agent.js';
 import {
   consumeLoginToken, createLoginToken, csrfToken, csrfValid, currentSession, endAllSessions, endSession, peekLoginToken, sameOrigin, startSession,
-  type Session,
+  SESSION_COOKIE, type Session,
 } from './session.js';
 import {
-  accountPage, authConfirmPage, dashboardPage, loginPage, messagePage, pageEditorPage, registrantsPage, resultsPage, sendPage, studioPage,
-  webinarPage, TIER_LIST, type AccountInfo, type ApiWebinar, type CallFlash, type CallList, type FollowupDraft, type Funnel, type LoginState,
+  accountPage, authConfirmPage, billingPage, connectPage, dashboardPage, duplicatePage, emailSettingsPage, emailsPage, generalPage, privacyPage, UNIT_MIN,
+  type FormResult, type ListTab, type WebinarStats, loginPage, messagePage, pageEditorPage, registrantPage, registrantsPage, resultsPage,
+  sendPage, studioPage, webinarPage, REG_FILTERS, TIER_LIST, type AccountInfo, type EmailsView, type LeadContextView, type RegFilter, type ApiWebinar, type CallFlash, type CallList, type FollowupDraft, type Funnel, type LoginState,
   type Nav, type RecordingInfo, type Registrant, type Report, type Tier,
 } from './host-views.js';
 
@@ -26,6 +33,7 @@ import {
 // inbox. Per email, whoever asks: no inbox flooding, silently, and high enough that strangers cannot lock the owner out.
 const LOGIN_IP_MAX = 10, LOGIN_EMAIL_IP_MAX = 3, LOGIN_EMAIL_MAX = 10;
 const TEN_MIN = 10 * 60_000, HOUR = 60 * 60_000;
+const DELETE_LOGIN_MAX_AGE_MS = 15 * 60_000;
 const emailSchema = z.email().max(320);
 
 /**
@@ -34,7 +42,9 @@ const emailSchema = z.email().max(320);
  */
 export const PROXY: [string, RegExp][] = [
   ['GET', /^\/v1\/webinars$/], ['POST', /^\/v1\/webinars$/], ['GET', /^\/v1\/webinars\/[^/]+$/], ['PATCH', /^\/v1\/webinars\/[^/]+$/],
-  ['PATCH', /^\/v1\/webinars\/[^/]+\/page$/], ['POST', /^\/v1\/webinars\/[^/]+\/end$/],
+  ['PATCH', /^\/v1\/webinars\/[^/]+\/page$/], ['POST', /^\/v1\/webinars\/[^/]+\/end$/], ['POST', /^\/v1\/webinars\/[^/]+\/duplicate$/],
+  // Emails tab: mail texts (page.mail via the emails API) and a test to the account's own address.
+  ['PATCH', /^\/v1\/webinars\/[^/]+\/emails$/], ['POST', /^\/v1\/webinars\/[^/]+\/emails\/test$/],
   ['GET', /^\/v1\/keys$/], ['POST', /^\/v1\/keys$/], ['DELETE', /^\/v1\/keys\/[^/]+$/],
   ['GET', /^\/v1\/embed$/], ['PUT', /^\/v1\/embed$/], ['GET', /^\/v1\/billing$/],
   // Studio: notices history (?types=host.notice). Results: follow-up drafts, approval (admin = the host session), send.
@@ -55,7 +65,7 @@ export const langOf = (c: Context): Lang => {
 /** This request's path and query: where the language toggle on the page sends the browser back to. */
 export const backOf = (c: Context) => { const u = new URL(c.req.url); return u.pathname + u.search; };
 
-export function registerHostApp(app: Hono<Env>, sql: Sql, cfg: Config, deps: { now?: () => Date; storage?: Storage }) {
+export function registerHostApp(app: Hono<Env>, sql: Sql, cfg: Config, deps: { now?: () => Date; storage?: Storage; fetch?: typeof fetch }) {
   const now = deps.now ?? (() => new Date());
   const base = (c: Context) => cfg.publicUrl ?? new URL(c.req.url).origin;
   const nav = (c: Context, s?: Session): Nav => {
@@ -71,6 +81,12 @@ export function registerHostApp(app: Hono<Env>, sql: Sql, cfg: Config, deps: { n
       method, headers: body === undefined ? {} : { 'Content-Type': 'application/json' }, body,
     }), { [INTERNAL_TENANT]: s.tenantId, [INTERNAL_KEY_MODE]: s.keyMode } as never);
     return { status: res.status, json: await res.json().catch(() => null) as any };
+  };
+
+  // Hoisted below: guard, notFound and webinarOf are declared further down; the routes only call them per request.
+  const kit: HostKit = {
+    sql, cfg, now, fetch: deps.fetch ?? fetch,
+    guard: (c) => guard(c), nav, page: (c, body, status) => page(c, body, status), notFound: (c, s) => notFound(c, s), webinarOf: (s, id) => webinarOf(s, id),
   };
 
   const ipLimit = limiter(LOGIN_IP_MAX, TEN_MIN);
@@ -248,8 +264,47 @@ export function registerHostApp(app: Hono<Env>, sql: Sql, cfg: Config, deps: { n
   app.get('/app', async (c) => {
     const s = await guard(c);
     if (s instanceof Response) return s;
-    const r = await v1(s, 'GET', '/v1/webinars');
-    return page(c, dashboardPage(nav(c, s), r.json.data as ApiWebinar[], maxViewersFor(s.plan, cfg.planMaxViewers, cfg.maxConcurrentViewers)));
+    // All of the tenant's webinars (pages of 100, at most 1,000): the tabs count and the search runs over all of them.
+    const list: ApiWebinar[] = [];
+    for (let cursor: string | null = null, i = 0; i < 10; i++) {
+      const r = await v1(s, 'GET', `/v1/webinars?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+      if (r.status !== 200) break;
+      list.push(...(r.json.data as ApiWebinar[]));
+      cursor = r.json.next_cursor;
+      if (!cursor) break;
+    }
+    const tab: ListTab = c.req.query('tab') === 'past' ? 'past' : 'upcoming';
+    const q = (c.req.query('q') ?? '').slice(0, 200);
+    // Right after the claim redirect: the checkout's API key, once. Taken and cleared in one statement.
+    const [flash] = await sql<{ k: string }[]>`
+      with old as (select welcome_key_sealed as k from app_sessions where token_hash = ${s.tokenHash} and welcome_key_sealed is not null for update)
+      update app_sessions set welcome_key_sealed = null from old where token_hash = ${s.tokenHash} returning old.k`;
+    let apiKey: string | undefined;
+    try { apiKey = flash ? unseal(flash.k, getCookie(c, SESSION_COOKIE) ?? '') : undefined; } catch { apiKey = undefined; }
+    const welcome = apiKey || !list.length
+      ? { name: (await sql<{ contact_name: string | null }[]>`select contact_name from tenants where id = ${s.tenantId}`)[0]?.contact_name ?? null, apiKey }
+      : undefined;
+    return page(c, dashboardPage(nav(c, s), list, maxViewersFor(s.plan, cfg.planMaxViewers, cfg.maxConcurrentViewers), {
+      tab, q, stats: await listStats(s, list.map((w) => w.id)), agent: await askPanelFor(kit, c, s), welcome,
+    }));
+  });
+  /** Registrations, attended (joined the room at least once, like the funnel) and a ready recording per webinar. Tenant-filtered. */
+  const listStats = async (s: Session, ids: string[]): Promise<Record<string, WebinarStats>> => {
+    if (!ids.length) return {};
+    const rows = await sql<{ id: string; regs: number; attended: number; recording: boolean }[]>`
+      select w.id,
+        (select count(*)::int from registrations r where r.webinar_id = w.id and r.tenant_id = w.tenant_id) as regs,
+        (select count(distinct f.registration_id)::int from funnel_events f where f.webinar_id = w.id and f.tenant_id = w.tenant_id and f.type = 'joined') as attended,
+        exists (select 1 from recordings rc where rc.webinar_id = w.id and rc.tenant_id = w.tenant_id and rc.status = 'ready'
+                and (rc.expires_at is null or rc.expires_at > ${now()})) as recording
+      from webinars w where w.tenant_id = ${s.tenantId} and w.id in ${sql(ids)}`;
+    return Object.fromEntries(rows.map((r) => [r.id, { regs: r.regs, attended: r.attended, recording: r.recording }]));
+  };
+  app.get('/app/webinars/:id/duplicate', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    const w = await webinarOf(s, c.req.param('id'));
+    return w ? page(c, duplicatePage(nav(c, s), w)) : notFound(c, s);
   });
   app.get('/app/', (c) => c.redirect('/app', 301));
 
@@ -263,7 +318,49 @@ export function registerHostApp(app: Hono<Env>, sql: Sql, cfg: Config, deps: { n
     return page(c, webinarPage(nav(c, s), w, {
       pageUrl: `${b}/w/${w.slug}`, icsUrl: `/w/${w.slug}/event.ics`,
       embedSnippet: `<div data-webinarclose-register="${w.id}" data-key="${t!.publishable_key}"></div>\n<script src="${b}/embed.js" async></script>`,
-    }, maxViewersFor(s.plan, cfg.planMaxViewers, cfg.maxConcurrentViewers), await recordingOf(s, w)));
+    }, maxViewersFor(s.plan, cfg.planMaxViewers, cfg.maxConcurrentViewers), await recordingOf(s, w), await setupOf(s, w), await askPanelFor(kit, c, s, w.id)));
+  });
+
+  /** Overview checklist: page content, a test mail for this webinar, first registration. Tenant-filtered like every query here. */
+  const setupOf = async (s: Session, w: ApiWebinar) => {
+    const [r] = await sql<{ regs: number; tests: number }[]>`
+      select (select count(*)::int from registrations where webinar_id = ${w.id} and tenant_id = ${s.tenantId}) as regs,
+             (select count(*)::int from mail_outbox where tenant_id = ${s.tenantId} and kind = 'test' and status not in ('failed', 'skipped') and meta->>'webinar_id' = ${w.id}) as tests`;
+    return { pageDone: !!(w.page.description?.trim() || w.page.learn?.length), testSent: r!.tests > 0, registrations: r!.regs };
+  };
+
+  app.get('/app/webinars/:id/emails', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    const w = await webinarOf(s, c.req.param('id'));
+    if (!w) return notFound(c, s);
+    const r = await v1(s, 'GET', `/v1/webinars/${w.id}/emails`);
+    if (r.status !== 200 || !Array.isArray(r.json?.kinds)) return notFound(c, s);
+    return page(c, emailsPage(nav(c, s), w, r.json as EmailsView));
+  });
+
+  // Mail preview: the draft subject and intro go through the same validation as PATCH /emails (mergePage), then the real
+  // mail renderer with example values. Nothing is saved or sent.
+  const mailPreviewBody = z.object({ kind: z.enum(MAIL_KINDS), subject: z.string().max(1000).optional(), intro: z.string().max(5000).optional() }).strict();
+  app.post('/app/webinars/:id/emails/preview', async (c) => {
+    const s = await currentSession(c, sql, now());
+    if (!s) return err(c, 401, 'unauthorized', 'Log in again');
+    const w = await webinarOf(s, c.req.param('id'));
+    if (!w) return err(c, 404, 'not_found', 'Webinar not found');
+    const parsed = mailPreviewBody.safeParse(await c.req.json().catch(() => undefined));
+    if (!parsed.success) return c.json({ error: { code: 'invalid_request', message: 'Request body is invalid', details: z.flattenError(parsed.error) } }, 400);
+    const { kind, subject, intro } = parsed.data;
+    const own = { ...(subject?.trim() ? { subject } : {}), ...(intro?.trim() ? { intro } : {}) };
+    const mail = { ...(w.page.mail ?? {}) } as Record<string, unknown>;
+    if (Object.keys(own).length) mail[kind] = own; else delete mail[kind];
+    const merged = mergePage(w.page, { mail: Object.keys(mail).length ? mail : null });
+    if (!merged.success) return c.json({ error: { code: 'invalid_request', message: 'Request body is invalid', details: z.flattenError(merged.error) } }, 400);
+    const [t] = await sql<{ name: string; plan: string | null; hide_badge: boolean; mail_footer: string | null }[]>`select name, plan, hide_badge, mail_footer from tenants where id = ${s.tenantId}`;
+    const row = { ...w, tenant_id: s.tenantId, starts_at: new Date(w.starts_at), page: merged.data, plan: t!.plan, hide_badge: t!.hide_badge } as WebinarRow;
+    const sample = row.page.language === 'nl' ? 'Sanne de Boer' : 'Alex Morgan'; // example registrant in the mail's language, never a real one
+    const m = renderMail({ kind, w: row, name: sample, host: t!.name, footer: t!.mail_footer, links: { join: '#', ics: '#', gcal: '#', unsubscribe: '#' } });
+    c.header('Cache-Control', 'no-store');
+    return c.json({ subject: m.subject, html: m.html });
   });
 
   app.get('/app/webinars/:id/page', async (c) => {
@@ -297,14 +394,31 @@ export function registerHostApp(app: Hono<Env>, sql: Sql, cfg: Config, deps: { n
       v1(s, 'GET', `/v1/webinars/${w.id}/registrations`), v1(s, 'GET', `/v1/webinars/${w.id}/report`),
     ]);
     const watched = new Map((rep.json.attendees as { registration_id: string; seconds_watched: number }[]).map((a) => [a.registration_id, a.seconds_watched]));
-    return (regs.json.data as Registrant[]).map((r) => ({ ...r, seconds_watched: watched.get(r.id) ?? 0 }));
+    const joined = new Set((rep.json.attendees as { registration_id: string; sessions: number }[]).filter((a) => a.sessions > 0).map((a) => a.registration_id));
+    return (regs.json.data as Registrant[]).map((r) => ({ ...r, seconds_watched: watched.get(r.id) ?? 0, attended: joined.has(r.id) }));
   };
 
   app.get('/app/webinars/:id/registrants', async (c) => {
     const s = await guard(c);
     if (s instanceof Response) return s;
     const w = await webinarOf(s, c.req.param('id'));
-    return w ? page(c, registrantsPage(nav(c, s), w, await registrants(s, w))) : notFound(c, s);
+    if (!w) return notFound(c, s);
+    const show = c.req.query('show');
+    const filter = (REG_FILTERS as readonly string[]).includes(show ?? '') ? show as RegFilter : undefined;
+    return page(c, registrantsPage(nav(c, s), w, await registrants(s, w), filter));
+  });
+
+  // One person: GET /v1/registrations/:rid/context in-process (tenant-filtered), and only when it belongs to this webinar.
+  app.get('/app/webinars/:id/registrants/:rid', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    const w = await webinarOf(s, c.req.param('id'));
+    const rid = c.req.param('rid');
+    if (!w || !UUID.test(rid)) return notFound(c, s);
+    const n = nav(c, s);
+    const r = await v1(s, 'GET', `/v1/registrations/${rid}/context?lang=${n.lang}`);
+    if (r.status !== 200 || r.json?.registration?.webinar_id !== w.id) return notFound(c, s);
+    return page(c, registrantPage(n, w, r.json as LeadContextView));
   });
 
   app.get('/app/webinars/:id/registrants.csv', async (c) => {
@@ -415,9 +529,143 @@ export function registerHostApp(app: Hono<Env>, sql: Sql, cfg: Config, deps: { n
     const url = typeof r.json?.portal_url === 'string' ? r.json.portal_url : '';
     if (r.status === 201 && /^https:\/\//.test(url)) return c.redirect(url, 303);
     const n = nav(c, s);
-    const back = { href: '/app/account', label: n.t.back_account };
+    const back = { href: '/app/settings/billing', label: n.t.back_account };
     if (r.status === 409) return page(c, messagePage(n, n.t.portal_manual_title, n.t.portal_manual_body, back), 409);
     return page(c, messagePage(n, n.t.portal_down_title, n.t.portal_down_body, back), r.status === 503 ? 503 : 502);
+  });
+
+  // ---------- settings (round 2) ----------
+  // General and Email are plain forms (no JS needed): the route builds the PATCH /v1/tenant body, /v1 validates it
+  // (header values: one line, no control characters, a valid reply-to), and the page shows the field errors.
+  type Tenant = {
+    name: string; billing_email: string | null; billing_status: string; past_due_since: Date | null; mail_from_name: string | null; mail_reply_to: string | null;
+    mail_footer: string | null; mail_schedule: unknown; page_defaults: Record<string, string>;
+  };
+  const tenantOf = async (s: Session) => (await sql<Tenant[]>`
+    select name, billing_email, billing_status, past_due_since, mail_from_name, mail_reply_to, mail_footer, mail_schedule, page_defaults
+    from tenants where id = ${s.tenantId}`)[0]!;
+  const fieldErrors = (json: any): string[] => {
+    const d = json?.error?.details ?? {};
+    const fe = Object.entries(d.fieldErrors ?? {}).map(([k, v]) => `${k}: ${[].concat(v as never).join(', ')}`);
+    return [...(d.formErrors ?? []), ...fe].length ? [...(d.formErrors ?? []), ...fe] : [json?.error?.message ?? 'Error'];
+  };
+  const formStrings = async (c: Context) => Object.fromEntries(Object.entries(await c.req.parseBody()).flatMap(([k, v]) => (typeof v === 'string' && k !== '_csrf' ? [[k, v]] : [])));
+  const generalView = (t: Tenant) => ({ name: t.name, email: t.billing_email, page_defaults: t.page_defaults ?? {}, billing_status: t.billing_status, paused: !billingOk(t, now()) });
+
+  app.get('/app/settings', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    return page(c, generalPage(nav(c, s), generalView(await tenantOf(s)), c.req.query('saved') === '1' ? { saved: true } : undefined));
+  });
+  app.post('/app/settings', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    const f = await formStrings(c);
+    const pd = Object.fromEntries(['logo_url', 'brand_color', 'timezone', 'language'].flatMap((k) => (f[k]?.trim() ? [[k, f[k]!.trim()]] : [])));
+    const r = await v1(s, 'PATCH', '/v1/tenant', JSON.stringify({ name: f.name ?? '', page_defaults: Object.keys(pd).length ? pd : null }));
+    if (r.status === 200) return c.redirect('/app/settings?saved=1', 303);
+    return page(c, generalPage(nav(c, s), generalView(await tenantOf(s)), { errors: fieldErrors(r.json) }, f), 400);
+  });
+
+  const emailView = async (s: Session, t: Tenant) => {
+    const [latest] = await sql<{ id: string; title: string }[]>`
+      select id, title from webinars where tenant_id = ${s.tenantId} order by created_at desc limit 1`;
+    return { email: t.billing_email, mail_from_name: t.mail_from_name, mail_reply_to: t.mail_reply_to, mail_footer: t.mail_footer,
+      mail_schedule: scheduleOf(t.mail_schedule), latest, billing_status: t.billing_status, paused: !billingOk(t, now()) };
+  };
+  app.get('/app/settings/email', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    return page(c, emailSettingsPage(nav(c, s), await emailView(s, await tenantOf(s)), c.req.query('saved') === '1' ? { saved: true } : undefined));
+  });
+  app.post('/app/settings/email', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    const f = await formStrings(c);
+    const opt = (k: string) => (f[k]?.trim() ? f[k] : null);
+    // Schedule from the form: {kind}.enabled (checkbox), {kind}.amount + {kind}.unit (reminders). A bad number goes to /v1 as is and comes back as a field error.
+    const sched: Record<string, Record<string, unknown>> = {};
+    for (const k of SCHEDULE_KINDS) {
+      const x: Record<string, unknown> = { enabled: f[`${k}.enabled`] === '1' };
+      if (k !== 'live') {
+        const unit = UNIT_MIN[(f[`${k}.unit`] ?? 'minutes') as keyof typeof UNIT_MIN] ?? 1;
+        x.offset_minutes = -Math.round(Number(f[`${k}.amount`] ?? 'NaN') * unit);
+        if (!Number.isFinite(x.offset_minutes as number)) x.offset_minutes = f[`${k}.amount`] ?? '';
+      }
+      sched[k] = x;
+    }
+    const r = await v1(s, 'PATCH', '/v1/tenant', JSON.stringify({
+      mail_from_name: opt('mail_from_name'), mail_reply_to: opt('mail_reply_to'), mail_footer: opt('mail_footer'), mail_schedule: sched,
+    }));
+    if (r.status === 200) return c.redirect('/app/settings/email?saved=1', 303);
+    return page(c, emailSettingsPage(nav(c, s), await emailView(s, await tenantOf(s)), { errors: fieldErrors(r.json) }, f), 400);
+  });
+
+  app.get('/app/settings/billing', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    const [b, t] = await Promise.all([v1(s, 'GET', '/v1/billing'), tenantOf(s)]);
+    const addon = c.req.query('addon');
+    return page(c, billingPage(nav(c, s), {
+      plan: b.json.plan, billing_status: b.json.billing_status, refundable_until: b.json.refund === 'eligible' ? b.json.refundable_until : null, paused: !billingOk(t, now()),
+      addon: b.json.agent_addon_available ? {
+        on: b.json.agent_plan === 'included', flash: addon === 'on' || addon === 'off' ? addon : undefined, where: platformWhere(nav(c, s).t, cfg.agent?.platformProvider),
+      } : undefined,
+    }));
+  });
+
+  // The agent add-on on or off (POST /v1/billing/agent-addon). A plain form: CSRF via the /app/* middleware.
+  app.post('/app/billing/agent-addon', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    const f = await c.req.parseBody();
+    const enabled = f.enabled === '1';
+    const r = await v1(s, 'POST', '/v1/billing/agent-addon', JSON.stringify({ enabled }));
+    if (r.status === 200) return c.redirect(`/app/settings/billing?addon=${enabled ? 'on' : 'off'}`, 303);
+    const n = nav(c, s);
+    const back = { href: '/app/settings/billing', label: n.t.back_account };
+    const code = String(r.json?.error?.code ?? '');
+    const body = code === 'payment_failed' ? n.t.addon_err_payment : code === 'billing_not_active' ? n.t.addon_err_billing : n.t.portal_down_body;
+    return page(c, messagePage(n, n.t.addon_err_title, body, back), r.status === 400 || r.status === 409 || r.status === 503 ? r.status : 502);
+  });
+
+  // Privacy: GET /v1/tenant/export streamed through as a download, DELETE /v1/tenant behind a typed DELETE.
+  const privacy = async (c: Context, s: Session, error?: string, status: 200 | 400 | 403 | 409 = 200) => {
+    const t = await tenantOf(s);
+    return page(c, privacyPage(nav(c, s), { billing_status: t.billing_status, paused: !billingOk(t, now()), canDelete: s.keyMode === 'live' }, error), status);
+  };
+  app.get('/app/settings/privacy', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    return privacy(c, s);
+  });
+  app.get('/app/settings/privacy/export', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    return app.fetch(new Request('http://in-process/v1/tenant/export'), { [INTERNAL_TENANT]: s.tenantId, [INTERNAL_KEY_MODE]: s.keyMode } as never);
+  });
+  app.post('/app/settings/privacy/delete', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    const n = nav(c, s);
+    const f = await c.req.parseBody();
+    if (f.confirm !== 'DELETE') return privacy(c, s, n.t.pv_delete_bad, 400);
+    // A stolen or forgotten session must not end the account: only within 15 minutes of logging in (security review L2).
+    if (now().getTime() - s.loggedInAt.getTime() > DELETE_LOGIN_MAX_AGE_MS) return privacy(c, s, n.t.pv_delete_reauth, 403);
+    const r = await v1(s, 'DELETE', '/v1/tenant', JSON.stringify({ confirm: 'DELETE' }));
+    if (r.status === 409) return privacy(c, s, n.t.pv_delete_live, 409);
+    if (r.status !== 202) return privacy(c, s, n.t.pv_delete_key, 403);
+    await endSession(c, sql, now()); // the DELETE revoked every session; drop the cookie too
+    const date = new Date(r.json.erase_after).toLocaleDateString(n.lang === 'nl' ? 'nl-NL' : 'en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+    return page(c, messagePage({ ...n, tenantName: undefined }, n.t.pv_deleted_title, n.t.pv_deleted_body.replace('{date}', date)), 200);
+  });
+
+  app.get('/app/account/connect', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    const [k, apps] = await Promise.all([v1(s, 'GET', '/v1/keys'), v1(s, 'GET', '/v1/oauth/connections')]);
+    const list = (r: { status: number; json: any }) => (r.status === 200 && Array.isArray(r.json?.data) ? r.json.data : []);
+    return page(c, connectPage(nav(c, s), { keys: list(k), connections: list(apps) }));
   });
 
   app.get('/app/account', async (c) => {
@@ -437,8 +685,12 @@ export function registerHostApp(app: Hono<Env>, sql: Sql, cfg: Config, deps: { n
       keys: k.json.data, publishable_key: e.json.publishable_key, allowed_origins: e.json.allowed_origins,
       webhooks: list(hooks), connections: list(apps), audit: list(audit), auditFilter,
     };
-    return page(c, accountPage(nav(c, s), info));
+    const ag = await agentOf(sql, s.tenantId);
+    return page(c, accountPage(nav(c, s), { ...info, agent: agentCard(nav(c, s), { enabled: !!ag?.enabled, pending: await pendingCount(sql, s.tenantId) }) }));
   });
+
+  // ---------- the dashboard agent (round 3, src/agent-host.ts) ----------
+  registerAgentHost(app, kit);
 }
 
 /** CSV cell: quoted, and a leading = + - @ (spreadsheet formula) is defused with a quote mark. */

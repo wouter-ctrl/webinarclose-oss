@@ -75,6 +75,9 @@ export const pageSchema = z.object(fields).partial().strict().superRefine((p, ct
   if (p.replay?.cta && !(p.ctas ?? []).some((c) => c.key === p.replay!.cta)) ctx.addIssue({ code: 'custom', path: ['replay', 'cta'], message: 'must be the key of one of ctas' });
 });
 export type Page = z.infer<typeof pageSchema>;
+/** Account defaults for new webinars (Settings > General, tenants.page_defaults): copied into page on create. */
+export const pageDefaults = z.object({ logo_url: fields.logo_url, brand_color: fields.brand_color, language: fields.language, timezone: fields.timezone }).partial().strict();
+export type PageDefaults = z.infer<typeof pageDefaults>;
 export type FormField = { key: string; label: string; type: (typeof FIELD_TYPES)[number]; required: boolean; options?: string[] };
 
 // ---------- merge fields ----------
@@ -230,12 +233,13 @@ const COPY = {
     ended_eyebrow: 'Webinar ended',
     chat: 'Chat', chat_msg: 'Message', chat_send: 'Send', chat_wait: 'Wait a moment before your next message.',
     chat_hide: 'Hide', chat_host: 'Host', chat_empty: 'No messages yet. Say hello.',
-    assistant: 'Assistant', chat_ai: 'AI assistant', chat_pinned: 'Pinned', chat_error: 'Your message was not sent. Try again.',
+    assistant: 'Assistant', chat_ai: 'AI assistant', chat_ai_behalf: 'AI assistant on behalf of {host}',
+    chat_ai_notice: 'Some answers in this chat are written by AI. Want a person? Ask for the host and your question is passed on.', chat_pinned: 'Pinned', chat_error: 'Your message was not sent. Try again.',
     chat_closed: 'The chat is closed.', offer: 'Offer', poll: 'Poll', poll_vote: 'Vote', poll_multi: 'Choose one or more.',
     poll_thanks: 'Thanks for voting. The results follow when the poll closes.', poll_results: 'Results', poll_votes: '{n} votes',
     replay: 'Replay', on_demand: 'On demand', replay_register: 'Watch the replay', replay_submit: 'Watch now',
     replay_register_body: 'Fill in your details and the recording starts right away.',
-    replay_until: 'Available until {date}', replay_expired: 'This replay is no longer available', replay_expired_body: 'The replay was available until {date}.',
+    replay_until: 'Available until {date}', replay_expired: 'This replay is no longer available', replay_expired_body: 'The replay was available until {date}.', organised_by: 'Organised by {name}',
     replay_processing: 'The replay is almost ready', replay_processing_body: 'We are preparing the recording. This page refreshes by itself.',
     replay_unavailable: 'There is no replay for this webinar', watch_replay: 'Watch the replay',
     ended_body_replay: 'Thank you for being there. The replay is ready for you.', speed: 'Speed', quality: 'Quality', auto: 'Auto',
@@ -274,12 +278,13 @@ const COPY = {
     ended_eyebrow: 'Webinar afgelopen',
     chat: 'Chat', chat_msg: 'Bericht', chat_send: 'Verstuur', chat_wait: 'Wacht even voor je volgende bericht.',
     chat_hide: 'Verbergen', chat_host: 'Host', chat_empty: 'Nog geen berichten. Zeg hallo.',
-    assistant: 'Assistent', chat_ai: 'AI-assistent', chat_pinned: 'Vastgezet', chat_error: 'Je bericht is niet verstuurd. Probeer het opnieuw.',
+    assistant: 'Assistent', chat_ai: 'AI-assistent', chat_ai_behalf: 'AI-assistent namens {host}',
+    chat_ai_notice: 'Sommige antwoorden in deze chat zijn door AI geschreven. Liever een mens? Vraag naar de host, dan wordt je vraag doorgegeven.', chat_pinned: 'Vastgezet', chat_error: 'Je bericht is niet verstuurd. Probeer het opnieuw.',
     chat_closed: 'De chat is gesloten.', offer: 'Aanbod', poll: 'Poll', poll_vote: 'Stem', poll_multi: 'Kies er een of meer.',
     poll_thanks: 'Bedankt voor je stem. De uitslag volgt als de poll sluit.', poll_results: 'Uitslag', poll_votes: '{n} stemmen',
     replay: 'Terugkijken', on_demand: 'On demand', replay_register: 'Bekijk de opname', replay_submit: 'Nu kijken',
     replay_register_body: 'Vul je gegevens in en de opname start direct.',
-    replay_until: 'Beschikbaar tot {date}', replay_expired: 'Deze opname is niet meer beschikbaar', replay_expired_body: 'De opname was beschikbaar tot {date}.',
+    replay_until: 'Beschikbaar tot {date}', replay_expired: 'Deze opname is niet meer beschikbaar', replay_expired_body: 'De opname was beschikbaar tot {date}.', organised_by: 'Georganiseerd door {name}',
     replay_processing: 'De opname is bijna klaar', replay_processing_body: 'We zetten de opname klaar. Deze pagina ververst vanzelf.',
     replay_unavailable: 'Er is geen opname van dit webinar', watch_replay: 'Bekijk de opname',
     ended_body_replay: 'Bedankt dat je erbij was. De opname staat voor je klaar.', speed: 'Snelheid', quality: 'Kwaliteit', auto: 'Auto',
@@ -295,6 +300,7 @@ export interface WebinarRow {
   status: 'scheduled' | 'live' | 'ended'; max_viewers: number; page: Page; paused_at?: Date | null; emails_enabled?: boolean; link_delivery?: 'instant' | 'email_only';
   plan?: Plan | null; hide_badge?: boolean; // set where the tenant row is joined; absent = badge on
   kind?: 'live' | 'on_demand'; record?: boolean;
+  mail_schedule?: unknown; // per-mail on/off and timing (src/mail-schedule.ts); absent or {} = the default schedule
   replay_gone?: boolean; // set where loaded with replayGoneSql (embed.ts): the recording expired or was purged, none is ready
 }
 export interface Links { page: string; join?: string; ics?: string; gcal?: string; share?: string; ctas?: { label: string; href: string }[]; replay?: string }
@@ -415,8 +421,8 @@ details{border-top:1px solid #e5e7eb;padding:12px 0}
 summary{cursor:pointer;font-weight:600}
 details p{margin:8px 0 0;color:#374151}
 section.block{margin:0 0 28px}
-footer{border-top:1px solid #f3f4f6;padding:20px 16px 32px;text-align:center;font-size:13px;color:#6b7280}
-footer a{color:#6b7280;display:inline-block;padding:8px}
+footer{border-top:1px solid #f3f4f6;padding:20px 16px 32px;text-align:center;font-size:13px;color:#4b5563}
+footer a{color:#4b5563;font-weight:500;display:inline-block;padding:8px}
 .steps{padding-left:22px;margin:0 0 8px}
 .steps li{margin:0 0 10px}
 .linkbox{display:flex;gap:8px;margin-top:6px}
@@ -629,8 +635,10 @@ ${footer(t, w, 'page')}`;
  */
 type ChatCopy = Pick<Copy, 'chat' | 'chat_msg' | 'chat_send' | 'chat_wait' | 'chat_hide' | 'chat_host' | 'chat_empty'>
   & Partial<Pick<Copy, 'chat_ai' | 'chat_pinned' | 'chat_error' | 'chat_closed'>>;
-export const chatPanel = (t: ChatCopy) =>
-  html`<section class="chat" id="chat" data-wait="${t.chat_wait}" data-hide="${t.chat_hide}" data-host="${t.chat_host}" data-ai="${t.chat_ai ?? COPY.en.chat_ai}"
+// host: the viewer page names on whose behalf the AI answers and shows a one-time notice above the first AI answer
+// (EU AI Act art. 50(1)); the studio passes none.
+export const chatPanel = (t: ChatCopy, host?: { name: string; behalf: string; notice: string }) =>
+  html`<section class="chat" id="chat" data-wait="${t.chat_wait}" data-hide="${t.chat_hide}" data-host="${t.chat_host}" data-ai="${host?.name ? host.behalf.replace('{host}', () => host.name) : t.chat_ai ?? COPY.en.chat_ai}"${host ? html` data-ai-notice="${host.notice}"` : ''}
   data-error="${t.chat_error ?? COPY.en.chat_error}" data-closed="${t.chat_closed ?? COPY.en.chat_closed}" aria-label="${t.chat}">
 <h2>${t.chat}</h2>
 <div class="chat-pin" hidden><span class="pin-label">${t.chat_pinned ?? COPY.en.chat_pinned}</span><span class="pin-body"></span></div>
@@ -678,7 +686,8 @@ export function renderJoin(w: WebinarRow, state: JoinState, links: Links, opts: 
   const scripts = [PAGE_JS];
   switch (state.kind) {
     case 'waiting':
-      refresh = state.startsSoon ? 30 : undefined; // server decides the next state; no countdown
+      // Always refresh: someone who opens the page early must still land in the live room (found in a live test).
+      refresh = state.startsSoon ? 15 : 120; // server decides the next state; no countdown
       content = state.fresh
         ? html`<h1>${p.thank_you_title ? merge(p.thank_you_title, vars) : t.registered}</h1>${named}${when(w, t)}
 ${p.thank_you_text ? html`<div class="prose" style="margin-top:16px">${paragraphs(merge(p.thank_you_text, vars))}</div>` : ''}
@@ -703,7 +712,7 @@ ${calendar}
 <p class="st" role="status">${t.connecting}</p>
 </div>
 ${liveExtras(t)}
-${chatPanel(t)}`;
+${chatPanel(t, { name: p.hosts?.[0]?.name ?? opts.host ?? '', behalf: t.chat_ai_behalf, notice: t.chat_ai_notice })}`;
       break;
     case 'paused':
       refresh = 15;
@@ -764,7 +773,7 @@ ${state.cta ? html`<a class="btn" href="${state.cta.href}">${state.cta.label}</a
       // Names the webinar like every other screen. The host's website when set; no link back to the webinar page,
       // which past the replay only says registration is closed (a loop), so the page ends calmly on the body text.
       content = html`<p class="eyebrow ended"><span class="dot" aria-hidden="true"></span>${w.kind === 'on_demand' ? t.on_demand : t.replay}</p>
-<h1>${t.replay_expired}</h1><p class="sub"><strong>${title}</strong></p><p class="muted">${fillDay(t.replay_expired_body, state.until, p.language, p.timezone)}</p>
+<h1>${t.replay_expired}</h1><p class="sub"><strong>${title}</strong></p>${opts.host ? html`<p>${t.organised_by.replace('{name}', () => opts.host!)}</p>` : ''}<p class="muted">${fillDay(t.replay_expired_body, state.until, p.language, p.timezone)}</p>
 ${p.website_url ? html`<a class="btn" href="${p.website_url}">${t.back_site}</a>` : ''}`;
       break;
     case 'processing':
@@ -780,6 +789,7 @@ ${p.website_url ? html`<a class="btn" href="${p.website_url}">${t.back_site}</a>
       content = html`<h1>${t.not_found}</h1><p class="muted">${t.not_found_body}</p><a class="btn" href="${links.page}">${t.register_cta}</a>`;
       break;
   }
-  const body = html`${header(p)}<main class="single">${content}</main>${footer(t, w, 'player')}`;
+  // The organiser's name in the header when there is no logo, so no replay state is an anonymous white page.
+  const body = html`${header(p, opts.host)}<main class="single">${content}</main>${footer(t, w, 'player')}`;
   return shell({ lang: p.language ?? 'en', title, brand, refresh, noindex: true, scripts }, body);
 }

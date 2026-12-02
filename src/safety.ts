@@ -125,7 +125,7 @@ export function registerAgentSafety(app: Hono<Env>, ctx: AgenticCtx): void {
     const tenantId = c.var.tenantId;
     // The caller is part of the fingerprint: another key (or mode) of the same tenant never gets this answer replayed,
     // so a replay cannot skip the handler's own checks (live_key_required, scope of the minted key).
-    const caller = `${c.var.keyId ?? 'session'}|${c.var.keyMode}`;
+    const caller = `${c.var.keyId ?? c.var.actor}|${c.var.keyMode}`;
     const fingerprint = sha256(`${caller}|${c.req.method.toUpperCase()} ${c.req.path}\n${raw}`);
     // Claim the key. An old row (24 h) or one left in flight by a crash (5 min) is taken over; the claim token makes
     // the store and the cleanup below act only on this request's own claim, never on a later takeover's.

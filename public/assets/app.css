@@ -39,13 +39,15 @@ main.wrap{padding-top:24px;padding-bottom:64px}
 .bar{border-bottom:1px solid var(--line)}
 .bar__in{display:flex;align-items:center;justify-content:space-between;gap:16px;row-gap:8px;min-height:64px;max-width:1200px;flex-wrap:wrap;padding-block:12px}
 /* one-colour app lockup; BRAND.md: the full lockup never below 200 px */
-.logo{flex:none}
+.logo{flex:none;display:flex;align-items:center;min-height:44px}
 .logo img{width:200px;min-width:200px;height:auto}
 .nav{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
 .nav a{text-decoration:none;font-weight:500;color:var(--muted)}
 .nav a:hover,.nav .link:hover{color:var(--text)}
 .nav a[aria-current]{color:var(--text);text-decoration:underline;text-decoration-thickness:2px}
 .nav .link{text-decoration:none;color:var(--muted)}
+/* 44px tap targets for every header link and button */
+.nav a,.nav .link{display:inline-flex;align-items:center;min-height:44px}
 .nav form{margin:0}
 .link{background:none;border:0;padding:0;color:inherit;font:inherit;font-weight:500;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 
@@ -77,6 +79,8 @@ input[aria-invalid=true]{border-color:var(--danger)}
 .check input{width:20px;height:20px;margin:2px 0 0;flex:none;accent-color:var(--text)}
 .field-err{color:var(--danger);font-size:14px;margin:6px 0 0}
 .form-msg{min-height:1.5em;margin:10px 0 0;font-size:15px}
+.login-join{margin:20px 0 0;color:var(--muted)}
+.login-join a{color:var(--text);font-weight:600}
 .form-msg.err{color:var(--danger)}
 .alert{background:var(--deep);border-left:4px solid var(--sand);border-radius:var(--r-sm);padding:12px 16px}
 fieldset.item{border:1px solid var(--line);border-radius:var(--r-sm);padding:4px 14px 14px;margin:0 0 12px}
@@ -92,6 +96,7 @@ summary{cursor:pointer;font-family:var(--font-display);font-weight:700;font-size
 .btn--quiet{border-color:var(--line);min-height:40px;padding:6px 16px;margin-top:8px}
 .btn--danger{border-color:var(--danger);color:var(--danger)}
 .btn--block{display:flex;width:100%;margin:0 0 20px}
+form .btn--block{margin-top:20px} /* a submit button never touches the field above it */
 .btn[disabled]{opacity:.5;cursor:not-allowed}
 .btn--call[disabled]{opacity:1;background:transparent;border-color:var(--line);color:var(--muted)}
 .btn[aria-pressed=true]{background:var(--text);color:var(--ground)}
@@ -113,7 +118,7 @@ a.row:hover{outline:1px solid var(--sand)}
 .tabs{display:flex;gap:4px;overflow-x:auto;margin:16px 0 24px;border-bottom:1px solid var(--line)}
 .tabs a{flex:none;padding:10px 14px;text-decoration:none;font-weight:600;color:var(--muted);border-bottom:3px solid transparent}
 .tabs a[aria-current]{color:var(--text);border-bottom-color:var(--text)}
-@media(max-width:599px){.tabs{gap:0;justify-content:space-between}.tabs a{padding:10px 6px;font-size:15px}}
+@media(max-width:599px){.tabs{gap:0}.tabs a{padding:10px 8px;font-size:15px}}
 
 /* copy boxes */
 .copybox{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center;margin:0 0 12px}
@@ -159,7 +164,8 @@ tr.revoked code{text-decoration:line-through}
 .editor__preview{position:sticky;top:12px;scroll-margin-top:12px}
 .preview{width:100%;height:min(70vh,640px);border:0;border-radius:var(--r-sm);background:var(--panel)}
 .errors{color:var(--danger);padding-left:20px}
-.sticky-save{position:sticky;bottom:0;background:var(--ground);padding:8px 0 12px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;align-items:center;gap:0 12px}
+/* solid and above the fields, and the background reaches into the side gutters so nothing shows next to it */
+.sticky-save{position:sticky;bottom:0;z-index:2;background:var(--ground);box-shadow:0 0 0 100vmax var(--ground);clip-path:inset(0 -100vmax);padding:8px 0 12px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;align-items:center;gap:0 12px}
 .sticky-save .btn{margin-top:8px}
 .sticky-save .form-msg{flex-basis:100%}
 /* under 900px the preview comes first (on-brand panel while it loads) and Save sits next to a jump link to it */
@@ -168,6 +174,7 @@ tr.revoked code{text-decoration:line-through}
 
 /* studio */
 .studio{display:grid;gap:20px}
+.controls+.hint{margin:20px 0 24px;max-width:60ch}
 .stage{position:relative;background:var(--deep);border-radius:var(--r-sm);overflow:hidden;aspect-ratio:16/9}
 .stage video{width:100%;height:100%;object-fit:contain;display:block}
 .stage .stage__pip{position:absolute;right:12px;bottom:12px;width:28%;height:auto;aspect-ratio:16/9;object-fit:cover;border-radius:var(--r-sm);border:2px solid var(--text)}
@@ -327,7 +334,9 @@ summary.small,.small{font-size:14px}
 .audit__route code{display:block;max-width:34ch;overflow:hidden;text-overflow:ellipsis}
 /* key and audit tables: stacked label/value cards on phones, so every column and the Revoke action stay visible */
 @media(max-width:599px){
-  .card .table-wrap--stack{background:none;overflow-x:visible}
+  .card .table-wrap--stack,main>.table-wrap--stack{background:none;overflow-x:visible}
+  main>.table-wrap--stack{margin-inline:0}
+  .stack tr[hidden]{display:none}
   .stack,.stack tbody,.stack tr{display:block}
   .stack thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
   .stack tr{background:var(--deep);border-radius:var(--r-sm);padding:6px 14px;margin:0 0 8px}
@@ -355,3 +364,103 @@ summary.small,.small{font-size:14px}
 .rec--processing .rec__state::before{background:var(--sand);border-color:var(--sand)}
 .rec--processing .rec__state{color:var(--text)}
 @media(min-width:600px){.rec__ready{flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between}.rec .btn{width:auto;flex:none}}
+/* host app v2: setup checklist, emails tab, registrant status and detail, connect your agent */
+.lead-in{max-width:68ch;margin:0 0 20px}
+.steps{list-style:none;margin:0;padding:0;display:grid;gap:10px}
+.step{display:flex;gap:12px;align-items:center}
+.step__mark{width:22px;height:22px;flex:none;border:2px solid var(--line-strong);border-radius:50%}
+.step--done .step__mark{background:var(--text);border-color:var(--text);box-shadow:inset 0 0 0 4px var(--panel)}
+.step--done a{color:var(--muted)}
+.rst{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;white-space:nowrap}
+.rst::before,.tier-link--attended::before,.tier-link--noshow::before{content:"";width:9px;height:9px;border-radius:50%;flex:none;background:var(--line-strong)}
+.rst--attended::before,.tier-link--attended::before{background:var(--text)}
+.rst--noshow::before,.tier-link--noshow::before{background:var(--danger)}
+.mails{list-style:none;margin:0;padding:0}
+.mail-form__head{display:flex;gap:14px;align-items:flex-start}
+.mail-form__head h2{margin:0 0 2px}
+.mail-form__num{display:inline-grid;place-items:center;width:32px;height:32px;flex:none;border-radius:50%;background:var(--deep);font-weight:700}
+.mail-form--on{outline:2px solid var(--line-strong);outline-offset:-2px}
+.mail-form__act{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
+.mail-form__act .btn{margin:0}
+.mail-form ::placeholder{color:var(--muted);opacity:1}
+.chip--btn{background:none;color:var(--text);cursor:pointer;font-size:13px;min-height:32px}
+.chip--btn:hover{border-color:var(--sand)}
+.mail-subj{margin:0 0 8px;overflow-wrap:anywhere}
+.preview--mail{background:#FBF4F0}
+.howto{margin:0;padding-left:22px;display:grid;gap:10px}
+.howto .copybox{margin-top:8px}
+.plain{list-style:none;margin:0 0 12px;padding:0}
+.plain li{padding:6px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.h1ish{font-size:clamp(22px,5vw,30px);margin:0}
+@media(max-width:599px){.chip--btn{min-height:44px}}
+/* round 2: webinar list (search, tabs, counts, duplicate), settings, mail timing */
+.row-wrap{display:flex;align-items:stretch;gap:8px;margin:0 0 8px}
+.row-wrap .row{flex:1;min-width:0;margin:0}
+.row__act{flex:none;display:inline-flex;align-items:center;padding:0 14px;min-height:44px;border:1px solid var(--line);border-radius:var(--r-sm);text-decoration:none;font-weight:600;font-size:14px;color:var(--muted)}
+.row__act:hover{border-color:var(--sand);color:var(--text)}
+.row__facts{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:14px;color:var(--muted);margin-top:2px}
+.search{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 8px}
+.search input[type=search]{flex:1 1 220px;width:auto}
+.search .btn{margin-top:0}
+.tabs .count{font-weight:500;color:var(--muted);font-size:14px}
+.timing{border:1px solid var(--line);border-radius:var(--r-sm);padding:10px 14px;margin:0 0 14px}
+.timing[disabled]{opacity:.7}
+.timing__when{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px}
+.timing__when input{width:96px}
+.timing__when select{width:auto}
+p.timing{border:0;padding:0}
+.mail-form--off .mail-form__head{opacity:.6}
+.sched{list-style:none;margin:0 0 16px;padding:0}
+.sched h3{margin:12px 0 6px;font-size:16px}
+@media(max-width:599px){.row-wrap{flex-direction:column;gap:4px}.row__act{justify-content:center}}
+/* round 2 design review */
+input:disabled,textarea:disabled,select:disabled{background:transparent;border-style:dashed;color:var(--sand);cursor:default}
+main:has(.settings-h) .card.narrow{margin-left:0}
+.chip--btn{align-items:center}
+.card>:last-child,.card form>:last-child{margin-bottom:0}
+.search input[type=search]{flex:1 1 0;min-width:0}
+.row-wrap{position:relative;display:block}
+.row-wrap .row{margin:0}
+.row__act{position:absolute;right:8px;bottom:6px;border:0;min-height:44px;padding:0 10px;font-weight:500;text-decoration:underline;background:none}
+.row-wrap .row{padding-bottom:44px}
+@media(min-width:900px){.row-wrap .row{padding-bottom:14px;padding-right:130px}.row__act{top:50%;bottom:auto;transform:translateY(-50%)}}
+@media(max-width:599px){.row-wrap{flex-direction:row}.tabs{mask-image:linear-gradient(90deg,#000 85%,transparent);-webkit-mask-image:linear-gradient(90deg,#000 85%,transparent)}}
+/* round 3: the dashboard agent (src/agent-views.ts). runstep, not step: .step is the round 2 setup checklist. */
+.actions{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:12px 0 20px}
+.card .actions:last-child{margin-bottom:0}
+.actions form{margin:0}
+.actions .btn{margin:0}
+.ask .actions a{display:inline-flex;align-items:center;min-height:44px}
+.ask .row{background:var(--deep);margin:0 0 12px}
+.ask .alert{margin-top:12px}
+.ask textarea{min-height:96px}
+.btn .count{display:inline-block;min-width:1.6em;padding:0 6px;border-radius:var(--pill);background:var(--deep);font-variant-numeric:tabular-nums;text-align:center}
+.status--error{color:var(--danger,#ff8a80)}
+.status--error::before{background:var(--danger,#ff8a80)}
+.runsteps,.proposals{list-style:none;padding:0;margin:0}
+.runstep{padding:12px 14px;border-radius:var(--r-sm);background:var(--deep);margin:0 0 8px}
+.runstep--model .hint{display:block}
+.runstep--ok,.runstep--error,.runstep--proposed{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.runstep details{border:0;padding:0;margin-left:auto}
+.runstep summary{font-weight:600}
+.runstep__k{display:block;font-weight:600;margin:0 0 4px}
+.runstep__text{white-space:pre-line;overflow-wrap:anywhere;margin:0 0 6px}
+.runstep--error{outline:1px solid var(--danger,#ff8a80)}
+.runstep--proposed{outline:1px solid var(--sand)}
+.runstep pre,.proposal pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0;max-height:320px;overflow:auto;flex-basis:100%}
+.proposal .head h2{margin:0;overflow-wrap:anywhere}
+.head{margin-bottom:8px}
+.diff{list-style:none;padding:0;margin:0 0 12px}
+.diff li{background:var(--deep);border-radius:var(--r-sm);padding:12px 14px;margin:0 0 8px}
+.diff__f{display:block;margin:0 0 8px;overflow-wrap:anywhere}
+.diff__pair{display:grid;gap:10px}
+@media(min-width:700px){.diff__pair{grid-template-columns:1fr 1fr}}
+.diff pre{margin:4px 0 0;max-height:220px;font-family:var(--font-text);font-size:15px}
+.diff__from pre{color:var(--muted)}
+.chat-list li.chat-ai-notice{color:var(--muted);font-size:13px}
+fieldset.item+label,label+fieldset.item,.hint+fieldset.item{margin-top:16px}
+
+/* login: API key is the secondary route, folded away */
+.login-key{padding:14px 24px}
+.login-key summary{font-family:var(--font-text);font-size:15px;font-weight:600;color:var(--muted)}
+.login-key[open] summary{margin-bottom:8px}

@@ -175,6 +175,7 @@ describe('dry run of every write changes nothing', () => {
       create_webinar: { title: 'Dry', starts_at: '2030-12-01T15:00:00Z', duration_min: 30, max_viewers: 10 },
       update_webinar: { webinar_id: vars.W, title: 'Dry title' },
       reschedule_webinar: { webinar_id: vars.W, starts_at: '2030-12-09T15:00:00Z' },
+      duplicate_webinar: { webinar_id: vars.W, starts_at: '2031-02-09T15:00:00Z' },
       end_webinar: { webinar_id: vars.LIVE },
       delete_webinar: { webinar_id: vars.W },
       update_page: { webinar_id: vars.W, title: 'Dry page', language: 'nl' },
@@ -225,6 +226,7 @@ describe('dry run of every write changes nothing', () => {
       'DELETE /v1/tenant': ['DELETE', '/v1/tenant', { confirm: 'DELETE' }, 403, 'live_key_required'], // test key: refused before anything
       'PUT /v1/embed': ['PUT', '/v1/embed', { allowed_origins: ['https://www.example.com'] }, 200],
       'POST /v1/billing/refund': ['POST', '/v1/billing/refund', {}, 400, 'dry_run_unsupported'],
+      'POST /v1/billing/agent-addon': ['POST', '/v1/billing/agent-addon', { enabled: true }, 400, 'dry_run_unsupported'],
       'DELETE /v1/oauth/connections/:client_id': ['DELETE', `/v1/oauth/connections/${id}`, undefined, 404, 'not_found'],
       // No bucket in this app: the recording writes answer 503 before anything (test/replays.test.ts dry runs them with one).
       'POST /v1/webinars/:id/recording/start': ['POST', `/v1/webinars/${vars.W}/recording/start`, undefined, 503, 'storage_not_configured'],

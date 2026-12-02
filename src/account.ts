@@ -7,6 +7,8 @@ import {
   refundableUntil, type Plan,
 } from './plans.js';
 
+import { scheduleOf } from './mail-schedule.js';
+
 const PROBE_TIMEOUT_MS = 5000;
 
 /** GET /v1/tenant (account summary) and GET /v1/health (tenant view). Owner: WPB (PLAN.md section 7). */
@@ -19,8 +21,9 @@ export function registerAccount(app: Hono<Env>, ctx: AgenticCtx): void {
       name: string; created_at: Date; plan: Plan | null; billing_status: string; paid_at: Date | null; refunded_at: Date | null;
       past_due_since: Date | null; stripe_customer_id: string | null; hide_badge: boolean; assistant_name: string | null;
       publishable_key: string; allowed_origins: string[]; billing_email: string | null; regs_24h: number;
+      mail_from_name: string | null; mail_reply_to: string | null; mail_footer: string | null; mail_schedule: unknown; page_defaults: unknown;
     }[]>`
-      select name, created_at, plan, billing_status, paid_at, refunded_at, past_due_since, stripe_customer_id, hide_badge,
+      select name, created_at, mail_from_name, mail_reply_to, mail_footer, mail_schedule, page_defaults, plan, billing_status, paid_at, refunded_at, past_due_since, stripe_customer_id, hide_badge,
              assistant_name, publishable_key, allowed_origins, billing_email,
              (select count(*)::int from registrations where tenant_id = ${t} and source = 'api' and created_at > now() - interval '24 hours') as regs_24h
       from tenants where id = ${t}`;
@@ -33,6 +36,9 @@ export function registerAccount(app: Hono<Env>, ctx: AgenticCtx): void {
         refundable_until: r.paid_at ? refundableUntil(r.paid_at) : null, portal_available: Boolean(r.stripe_customer_id && cfg.stripe),
       },
       hide_badge: r.hide_badge, badge: badgeOn(r), can_hide_badge: canHideBadge(r.plan),
+      // Settings > General and Email. The sending address is always ours; mail_from_name is only its display name.
+      mail_from_name: r.mail_from_name, mail_reply_to: r.mail_reply_to, mail_footer: r.mail_footer,
+      mail_schedule: scheduleOf(r.mail_schedule), page_defaults: r.page_defaults,
       assistant_name: r.assistant_name, // null: the live chat labels AI messages "Assistant" ("Assistent" in Dutch)
       publishable_key: r.publishable_key, allowed_origins: r.allowed_origins,
       caps: {

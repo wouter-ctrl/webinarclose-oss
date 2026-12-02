@@ -104,7 +104,8 @@ describe('API proxy allowlist (agentic routes)', () => {
   it('lists exactly the routes the app screens call', () => {
     expect(PROXY.map(([m, re]) => `${m} ${re.source}`)).toEqual([
       'GET ^\\/v1\\/webinars$', 'POST ^\\/v1\\/webinars$', 'GET ^\\/v1\\/webinars\\/[^/]+$', 'PATCH ^\\/v1\\/webinars\\/[^/]+$',
-      'PATCH ^\\/v1\\/webinars\\/[^/]+\\/page$', 'POST ^\\/v1\\/webinars\\/[^/]+\\/end$',
+      'PATCH ^\\/v1\\/webinars\\/[^/]+\\/page$', 'POST ^\\/v1\\/webinars\\/[^/]+\\/end$', 'POST ^\\/v1\\/webinars\\/[^/]+\\/duplicate$',
+      'PATCH ^\\/v1\\/webinars\\/[^/]+\\/emails$', 'POST ^\\/v1\\/webinars\\/[^/]+\\/emails\\/test$',
       'GET ^\\/v1\\/keys$', 'POST ^\\/v1\\/keys$', 'DELETE ^\\/v1\\/keys\\/[^/]+$',
       'GET ^\\/v1\\/embed$', 'PUT ^\\/v1\\/embed$', 'GET ^\\/v1\\/billing$',
       'GET ^\\/v1\\/webinars\\/[^/]+\\/live\\/events$',

@@ -1,0 +1,3 @@
+# Placeholder keys (wc_live_...) in curl examples, not secrets.
+docs/embed.md:curl-auth-header:25
+docs/embed.md:curl-auth-header:199

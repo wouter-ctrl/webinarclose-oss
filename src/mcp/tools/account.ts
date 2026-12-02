@@ -21,7 +21,11 @@ export const accountTools: ToolDef[] = [
     title: 'Update account settings',
     group: 'Account',
     description: 'Change account settings: hide_badge (pro, business and scale only), assistant_name (1-40 chars, null resets to "Assistant"), '
-      + 'allowed_origins (replaces the list of sites that may embed the registration form, exact origins like https://www.example.com, max 20). '
+      + 'allowed_origins (replaces the list of sites that may embed the registration form, exact origins like https://www.example.com, max 20), '
+      + 'name (company name in mails and pages), mail_from_name (display name in From; the sending address stays Webinarclose\'s), '
+      + 'mail_reply_to (where registrant replies go; default the account email), mail_footer (plain text line under every registrant mail), '
+      + 'mail_schedule (default reminder timing for NEW webinars, same shape as update_email_texts timing) and page_defaults '
+      + '(logo_url, brand_color, language, timezone for new webinars). null resets a setting. '
       + 'Give only what changes. Needs an admin key. Returns the new values and changes [{field, from, to}].',
     scope: 'admin',
     kind: 'write',
@@ -31,6 +35,17 @@ export const accountTools: ToolDef[] = [
       hide_badge: z.boolean().optional().describe('true hides the "Hosted with Webinarclose" badge on pages and mails (pro, business and scale plans only)'),
       assistant_name: z.string().min(1).max(40).nullable().optional().describe('Name on AI messages in the live chat, 1-40 chars, e.g. "Ava"; null = "Assistant"'),
       allowed_origins: z.array(z.string().max(200)).max(20).optional().describe('Replaces the list: exact origins that may embed the form, e.g. ["https://www.example.com"]'),
+      name: z.string().min(1).max(100).optional().describe('Company name, shown as the host in mails and pages'),
+      mail_from_name: z.string().min(1).max(60).nullable().optional().describe('From display name, e.g. "Northwind Academy"; no < > " @ \\; null = Webinarclose'),
+      mail_reply_to: z.string().max(254).nullable().optional().describe('Reply-To address for registrant mails; null = the account email'),
+      mail_footer: z.string().min(1).max(500).nullable().optional().describe('Plain text under every registrant mail, e.g. company address; null = none'),
+      mail_schedule: z.object({
+        reminder_24h: z.object({ enabled: z.boolean().optional(), offset_minutes: z.number().int().min(-10080).max(-5).optional() }).strict().optional(),
+        reminder_1h: z.object({ enabled: z.boolean().optional(), offset_minutes: z.number().int().min(-10080).max(-5).optional() }).strict().optional(),
+        live: z.object({ enabled: z.boolean().optional() }).strict().optional(),
+      }).strict().nullable().optional().describe('Default mail timing for new webinars; null = 24 h, 1 h and at the start'),
+      page_defaults: z.object({ logo_url: z.string().optional(), brand_color: z.string().optional(), language: z.enum(['en', 'nl']).optional(), timezone: z.string().optional() })
+        .strict().nullable().optional().describe('Defaults for new webinar pages; null = none'),
     },
   }),
   defineTool({

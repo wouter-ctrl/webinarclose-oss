@@ -224,6 +224,25 @@ describe('thank-you page and waiting room', () => {
 });
 
 describe('funnel and timeline', () => {
+  it('report attended equals the funnel joined step, also for a 0 second session', async () => {
+    const w = await newWebinar(keyA);
+    const regs = [];
+    for (const i of [0, 1, 2]) regs.push(await json(await call('POST', `/public/v1/webinars/${w.id}/registrations`, { key: pubA, origin: SITE, body: { name: `Q${i}`, email: `q${i}@x.example` } })));
+    const t = NOW.getTime();
+    const session = async (regId: string, sid: string, sec: number) => {
+      const participant = { sid, identity: `viewer:${regId}` };
+      expect((await signedWebhook(lk('participant_joined', w, { participant }, t))).status).toBe(200);
+      expect((await signedWebhook(lk('participant_left', w, { participant }, t + sec * 1000))).status).toBe(200);
+    };
+    await session(regs[0].registration_id, 'PQ_1', 0); // joined and dropped within the second
+    await session(regs[1].registration_id, 'PQ_2', 600);
+    const f = await json(await call('GET', `/v1/webinars/${w.id}/funnel`, { key: keyA }));
+    const r = await json(await call('GET', `/v1/webinars/${w.id}/report`, { key: keyA }));
+    expect(f.steps.find((s: { step: string }) => s.step === 'joined').count).toBe(2);
+    expect(r).toMatchObject({ registered: 3, attended: 2 });
+  });
+
+
   it('counts each step with conversion and breakdowns; watched from webhooks; tenant isolated', async () => {
     const w = await newWebinar(keyA);
     for (const s of ['linkedin', 'linkedin', 'linkedin', 'mail']) await app.request(`/w/${w.slug}?utm_source=${s}`, { headers: { 'X-Forwarded-For': `10.5.0.${++ip % 250}` } });

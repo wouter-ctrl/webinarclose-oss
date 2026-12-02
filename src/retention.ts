@@ -32,6 +32,8 @@ export const AGENT_RETENTION = {
   oauth_refresh_tokens: 0, // only whole dead families: a used token must stay to detect its reuse while the grant lives
   oauth_keys: DAY, // OAuth access tokens (1 h keys, revoked on every refresh), a day after they expired
   oauth_clients: 30 * DAY, // registered clients unused for 30 days that hold no live grant
+  agent_runs: 90 * DAY, // dashboard agent runs with their steps (tool output can hold registrant names and answers)
+  agent_proposals: 90 * DAY, // decided proposals; pending ones stay until the host decides
 } as const;
 type AgentRule = keyof typeof AGENT_RETENTION;
 
@@ -55,6 +57,9 @@ const agentRules = (sql: Sql, now: Date, batch: number): Record<AgentRule, (cut:
   oauth_refresh_tokens: (cut) => sql`delete from oauth_refresh_tokens where token_hash in (
     select token_hash from oauth_refresh_tokens t where not exists (
       select 1 from oauth_refresh_tokens l where l.family = t.family and l.revoked_at is null and l.expires_at >= ${cut}) limit ${batch})`,
+  agent_runs: (cut) => sql`delete from agent_runs where id in (select id from agent_runs where created_at < ${cut} and status <> 'running' limit ${batch})`,
+  agent_proposals: (cut) => sql`delete from agent_proposals where id in (
+    select id from agent_proposals where decided_at < ${cut} and status not in ('pending', 'executing') limit ${batch})`,
   oauth_keys: (cut) => sql`delete from api_keys where id in (
     select id from api_keys where oauth_client_id is not null and expires_at < ${cut} limit ${batch})`,
   oauth_clients: (cut) => sql`delete from oauth_clients c where coalesce(c.last_used_at, c.created_at) < ${cut}

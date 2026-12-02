@@ -18,6 +18,13 @@ const textPatch = z.object({
   intro: z.string().max(1000).nullable().optional().describe('Max 1000 chars; null = back to the default'),
 }).strict().nullable().optional()
   .describe('{subject?, intro?} for this mail kind; null resets both to the default; leave out to keep it');
+const enabledField = z.boolean().optional().describe('false: this mail is not sent (queued ones are skipped); true: sent again');
+const offsetField = z.number().int().min(-10080).max(-5).optional()
+  .describe('Minutes before the start, -10080 (7 days) to -5; e.g. -2880 = 2 days before. Only before the webinar starts.');
+const reminderPatch = z.object({ subject: z.string().max(200).nullable().optional(), intro: z.string().max(1000).nullable().optional(), enabled: enabledField, offset_minutes: offsetField })
+  .strict().nullable().optional().describe('{subject?, intro?, enabled?, offset_minutes?}; null resets texts and timing to the default');
+const livePatch = z.object({ subject: z.string().max(200).nullable().optional(), intro: z.string().max(1000).nullable().optional(), enabled: enabledField })
+  .strict().nullable().optional().describe('{subject?, intro?, enabled?}; the live mail always goes at the start; null resets it');
 
 export const followupTools: ToolDef[] = [
   defineTool({
@@ -26,7 +33,8 @@ export const followupTools: ToolDef[] = [
     group: 'Emails',
     description: 'Read the four registrant emails of a webinar (kind: confirmation, reminder_24h, reminder_1h, live). Per kind: '
       + 'subject and intro as {effective, default, overridden, preview}, and when it is sent (send.offset_minutes from the start: '
-      + 'confirmation null = right after registering, reminder_24h -1440, reminder_1h -60, live 0). merge_fields lists the '
+      + 'confirmation null = right after registering, reminder_24h -1440, reminder_1h -60, live 0 by default; send.enabled false = '
+      + 'switched off; the confirmation is always sent). merge_fields lists the '
       + 'placeholders you may use, e.g. {first_name|there}, {webinar_title}, {host}, {company}.',
     scope: 'read',
     kind: 'read',
@@ -38,15 +46,17 @@ export const followupTools: ToolDef[] = [
     name: 'update_email_texts',
     title: 'Update email texts',
     group: 'Emails',
-    description: 'Change the subject and/or intro of registrant emails for one webinar. Give only the kinds to change, e.g. '
+    description: 'Change the subject and/or intro, and for reminder_24h, reminder_1h and live whether they are sent (enabled) and for '
+      + 'the two reminders when (offset_minutes before the start, 5 minutes to 7 days). Timing changes only before the webinar starts '
+      + '(webinar_started otherwise); queued reminders follow at once. Give only the kinds to change, e.g. '
       + '{"webinar_id":"...","reminder_24h":{"subject":"Tomorrow: {webinar_title}","intro":"Hi {first_name|there}, see you tomorrow."}}. '
-      + 'A field set to null goes back to the default; a kind set to null resets both. Unknown merge fields are refused '
+      + 'subject or intro set to null goes back to the default text; a kind set to null resets its texts and timing. Unknown merge fields are refused '
       + '(invalid_request). Returns the same shape as get_email_texts. Use send_test_email to check the result.',
     scope: 'write',
     kind: 'write',
     rest: 'PATCH /v1/webinars/:id/emails',
     params: { id: 'webinar_id' },
-    inputSchema: { webinar_id: webinarId, confirmation: textPatch, reminder_24h: textPatch, reminder_1h: textPatch, live: textPatch },
+    inputSchema: { webinar_id: webinarId, confirmation: textPatch, reminder_24h: reminderPatch, reminder_1h: reminderPatch, live: livePatch },
   }),
   defineTool({
     name: 'send_test_email',

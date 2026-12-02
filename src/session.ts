@@ -62,8 +62,8 @@ export async function startSession(c: Context, sql: Sql, tenantId: string, via: 
   const old = getCookie(c, SESSION_COOKIE);
   if (isToken(old)) await sql`update app_sessions set revoked_at = ${now} where token_hash = ${hashKey(old)} and revoked_at is null`;
   const token = newToken();
-  await sql`insert into app_sessions (token_hash, tenant_id, via, api_key_id, expires_at)
-            values (${hashKey(token)}, ${tenantId}, ${via}, ${apiKeyId ?? null}, ${new Date(now.getTime() + SESSION_TTL_MS)})`;
+  await sql`insert into app_sessions (token_hash, tenant_id, via, api_key_id, created_at, expires_at)
+            values (${hashKey(token)}, ${tenantId}, ${via}, ${apiKeyId ?? null}, ${now}, ${new Date(now.getTime() + SESSION_TTL_MS)})`;
   setCookie(c, SESSION_COOKIE, token, cookieOpts(SESSION_TTL_MS / 1000));
   return token;
 }
@@ -72,6 +72,8 @@ export interface Session {
   tokenHash: string; tenantId: string; tenantName: string; plan: string | null; billingStatus: string; email: string | null;
   /** Mode of the /v1 calls this session makes: the login key's mode, or live for a magic link or claim (it proves the mailbox or the checkout). */
   keyMode: 'live' | 'test';
+  /** When this login happened: deleting the account needs a recent one (src/host.ts). */
+  loggedInAt: Date;
 }
 
 /**
@@ -81,13 +83,13 @@ export interface Session {
 export async function currentSession(c: Context, sql: Sql, now: Date): Promise<Session | undefined> {
   const token = getCookie(c, SESSION_COOKIE);
   if (!isToken(token)) return undefined;
-  const [s] = await sql<{ token_hash: string; tenant_id: string; name: string; plan: string | null; billing_status: string; billing_email: string | null; via: string; key_mode: 'live' | 'test' | null }[]>`
-    select s.token_hash, s.tenant_id, t.name, t.plan, t.billing_status, t.billing_email, s.via, k.mode as key_mode
+  const [s] = await sql<{ token_hash: string; tenant_id: string; name: string; plan: string | null; billing_status: string; billing_email: string | null; via: string; key_mode: 'live' | 'test' | null; created_at: Date }[]>`
+    select s.created_at, s.token_hash, s.tenant_id, t.name, t.plan, t.billing_status, t.billing_email, s.via, k.mode as key_mode
     from app_sessions s join tenants t on t.id = s.tenant_id left join api_keys k on k.id = s.api_key_id
     where s.token_hash = ${hashKey(token)} and s.revoked_at is null and s.expires_at > ${now}
       and t.billing_status in ${sql(APP_LOGIN_STATUSES)} and t.deletion_requested_at is null and (s.api_key_id is null or k.revoked_at is null)`;
   return s && { tokenHash: s.token_hash, tenantId: s.tenant_id, tenantName: s.name, plan: s.plan, billingStatus: s.billing_status, email: s.billing_email,
-    keyMode: s.via === 'api_key' ? s.key_mode ?? 'test' : 'live' };
+    keyMode: s.via === 'api_key' ? s.key_mode ?? 'test' : 'live', loggedInAt: s.created_at };
 }
 
 /** Log out everywhere: every open session of the tenant, this browser's included. */

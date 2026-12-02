@@ -1,6 +1,7 @@
 // Every mail string lives here; EN default, NL when page.language is nl.
 // No em-dashes in copy. {title}, {name}, {host} are filled in by fill().
 import { badgeOn } from './plans.js';
+import { copyKindOf } from './mail-schedule.js';
 import { SITE_URL, badgeUrl, formatDay, formatWhen, html, merge, mergeVars, personalValue, raw, type WebinarRow } from './page.js';
 
 export type MailKind = 'confirmation' | 'reminder_24h' | 'reminder_1h' | 'live' | 'replay_attended' | 'replay_noshow' | 'replay_access';
@@ -14,6 +15,8 @@ export const MAIL_COPY = {
     subject_reminder_24h: 'Tomorrow: {title}',
     subject_reminder_1h: 'Starts in 1 hour: {title}',
     subject_live: 'Starting now: {title}',
+    subject_reminder_custom: 'Coming up: {title}', // a reminder at a time the host chose (not 24 h or 1 h before)
+    intro_reminder_custom: '{title} is coming up. Here is your personal link again.',
     hi: 'Hi {name},',
     hi_anon: 'Hi,',
     intro_confirmation: 'Your seat for {title} is saved.',
@@ -59,6 +62,8 @@ export const MAIL_COPY = {
     subject_reminder_24h: 'Morgen: {title}',
     subject_reminder_1h: 'Over 1 uur: {title}',
     subject_live: 'We beginnen nu: {title}',
+    subject_reminder_custom: 'Binnenkort: {title}',
+    intro_reminder_custom: '{title} komt eraan. Hier is je persoonlijke link nog een keer.',
     hi: 'Hoi {name},',
     hi_anon: 'Hoi,',
     intro_confirmation: 'Je plek voor {title} is gereserveerd.',
@@ -110,12 +115,16 @@ export const fill = (s: string, v: Record<string, string>) => s.replace(/\{(\w+)
  */
 export const greetingName = (name: string) => personalValue(name);
 
+/** The host's footer (Settings > Email) as lines: plain text, at most 10 lines, never HTML. */
+const hostFooter = (s: string | null | undefined) => (s ?? '').replace(/\r\n?/g, '\n').split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 10);
+
 const C = { aubergine: '#22101F', milk: '#FBF4F0', butter: '#FFD35C', muted: '#6B5A66' };
 
 export interface MailInput {
   kind: MailKind; w: WebinarRow; name: string; host: string; answers?: Record<string, unknown>;
   links: { join: string; ics: string; gcal: string; unsubscribe: string }; // join is the replay link for replay kinds
   until?: Date; // replay deadline
+  footer?: string | null; // Settings > Email: the host's own line under the mail (plain text, escaped)
   test?: boolean; // test mail to the account owner (POST /v1/webinars/{id}/emails/test): subject prefix and a note on top
 }
 
@@ -131,9 +140,11 @@ export function renderMail(m: MailInput): { subject: string; html: string; text:
   // Tenant overrides (page.mail.{kind}) take merge fields; registrant values pass personalValue() first.
   const own = m.w.page.mail?.[m.kind];
   const vars = mergeVars(m.w, m.host, { name: m.name, answers: m.answers });
-  const mailSubject = own?.subject ? merge(own.subject, vars) : f(t[`subject_${m.kind}`]);
+  const ck = copyKindOf(m.kind, m.w.mail_schedule) as MailKind | 'reminder_custom'; // default text follows the timing
+  const mailSubject = own?.subject ? merge(own.subject, vars) : f(t[`subject_${ck}`]);
   const subject = m.test ? fill(t.test_subject, { subject: mailSubject }) : mailSubject;
-  const intro = own?.intro ? merge(own.intro, vars) : f(t[`intro_${m.kind}`]);
+  const intro = own?.intro ? merge(own.intro, vars) : f(t[`intro_${ck}`]);
+  const footer = hostFooter(m.footer);
   const name = greetingName(m.name);
   const hi = name ? fill(t.hi, { name }) : t.hi_anon;
   const button = replay ? t.button_replay : m.kind === 'live' ? t.button_live : t.button;
@@ -163,6 +174,7 @@ ${showCal ? p(html`${t.calendar} <a href="${m.links.ics}" style="color:${C.auber
 ${p(t.personal, `font-size:14px;color:${C.muted}`)}
 </td></tr>
 </table>
+${footer.length ? html`<p style="max-width:560px;margin:16px auto 0;font-size:13px;color:${C.muted}">${footer.map((l, i) => (i ? html`<br>${l}` : l))}</p>` : ''}
 <p style="max-width:560px;margin:16px auto 0;font-size:13px;color:${C.muted}">${f(t.reason)} ${f(t.sent_by)}${transactional ? '' : html`<br><a href="${m.links.unsubscribe}" style="color:${C.muted}">${t.unsubscribe}</a>`}${badge ? html`<br><a href="${badge.url}" style="color:${C.muted}">${badge.text}</a>` : ''}</p>
 </td></tr></table>
 </body></html>`.s;
@@ -170,7 +182,7 @@ ${p(t.personal, `font-size:14px;color:${C.muted}`)}
   const text = [
     ...(m.test ? [t.test_note, ''] : []), hi, '', intro, '', ...(replay ? (until ? [until, ''] : []) : [`${t.when}: ${when}`, '']), `${button}: ${m.links.join}`, '', how,
     ...(showCal ? ['', `${t.calendar}`, `${t.ics}: ${m.links.ics}`, `${t.gcal}: ${m.links.gcal}`] : []),
-    '', t.personal, '', '--', f(t.reason), f(t.sent_by),
+    '', t.personal, '', '--', ...(footer.length ? [...footer, ''] : []), f(t.reason), f(t.sent_by),
     ...(transactional ? [] : [`${t.unsubscribe}: ${m.links.unsubscribe}`]),
     ...(badge ? [`${badge.text}: ${badge.url}`] : []),
   ].join('\n');
@@ -178,7 +190,7 @@ ${p(t.personal, `font-size:14px;color:${C.muted}`)}
 }
 
 export interface FollowupInput {
-  w: WebinarRow; host: string; subject: string; body: string;
+  w: WebinarRow; host: string; subject: string; body: string; footer?: string | null;
   links: { unsubscribe: string };
 }
 
@@ -195,6 +207,7 @@ export function renderFollowup(m: FollowupInput): { subject: string; html: strin
   const body = m.body.replace(/\r\n?/g, '\n').trim();
   const paras = body.split(/\n{2,}/).map((para) => para.split('\n'));
   const badge = SITE_URL && badgeOn(m.w) ? { text: t.badge, url: badgeUrl(m.w.tenant_id, 'mail') } : undefined;
+  const footer = hostFooter(m.footer);
   const html_ = html`<!doctype html>
 <html lang="${m.w.page.language ?? 'en'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light"><title>${subject}</title></head>
 <body style="margin:0;padding:0;background:${C.milk};color:${C.aubergine};font:16px/1.55 -apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
@@ -208,11 +221,12 @@ export function renderFollowup(m: FollowupInput): { subject: string; html: strin
 ${paras.map((lines) => html`<p style="margin:0 0 16px">${lines.map((l, i) => (i ? html`<br>${l}` : l))}</p>`)}
 </td></tr>
 </table>
+${footer.length ? html`<p style="max-width:560px;margin:16px auto 0;font-size:13px;color:${C.muted}">${footer.map((l, i) => (i ? html`<br>${l}` : l))}</p>` : ''}
 <p style="max-width:560px;margin:16px auto 0;font-size:13px;color:${C.muted}">${f(t.reason)} ${f(t.sent_by)}<br><a href="${m.links.unsubscribe}" style="color:${C.muted}">${t.unsubscribe_followup}</a>${badge ? html`<br><a href="${badge.url}" style="color:${C.muted}">${badge.text}</a>` : ''}</p>
 </td></tr></table>
 </body></html>`.s;
   const text = [
-    body, '', '--', f(t.reason), f(t.sent_by), `${t.unsubscribe_followup}: ${m.links.unsubscribe}`,
+    body, '', '--', ...(footer.length ? [...footer, ''] : []), f(t.reason), f(t.sent_by), `${t.unsubscribe_followup}: ${m.links.unsubscribe}`,
     ...(badge ? [`${badge.text}: ${badge.url}`] : []),
   ].join('\n');
   return { subject, html: html_, text };

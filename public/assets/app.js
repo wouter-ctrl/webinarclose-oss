@@ -84,6 +84,7 @@
           return;
         }
         if (isEdit) saved = all;
+        if (form.hasAttribute('data-reload-on-save')) { location.reload(); return; }
         if (btn.dataset.saved) msg.textContent = btn.dataset.saved;
       } catch {
         msg.textContent = document.documentElement.lang === 'nl' ? 'Geen verbinding. Probeer het opnieuw.' : 'No connection. Please try again.';
@@ -168,6 +169,104 @@
     });
   });
 
+  // ---------- emails tab ----------
+  // Per mail: save (PATCH /emails, empty = back to the default), preview (the real renderer, nothing saved), test to me.
+  const mailEditor = document.getElementById('mail-editor');
+  if (mailEditor) {
+    const id = encodeURIComponent(mailEditor.dataset.id);
+    const copy = JSON.parse(document.getElementById('mail-copy')?.textContent || '{}');
+    const offline = nl ? 'Geen verbinding. Probeer het opnieuw.' : 'No connection. Please try again.';
+    const mframe = mailEditor.querySelector('iframe');
+    const merrors = mailEditor.querySelector('.errors');
+    const subj = mailEditor.querySelector('[data-preview-subject]');
+    const of = mailEditor.querySelector('[data-preview-of]');
+    let lastField = null, mseq = 0, mtimer;
+    const text = (f) => ({ subject: f.elements.subject.value, intro: f.elements.intro.value });
+    async function mailPreview(f) {
+      const mine = ++mseq;
+      const r = await api('POST', `/app/webinars/${id}/emails/preview`, { kind: f.dataset.kind, ...text(f) }).catch(() => null);
+      if (!r || mine !== mseq) return;
+      $$('.mail-form', mailEditor).forEach((x) => x.classList.toggle('mail-form--on', x === f));
+      of.textContent = (copy.preview_of || '{mail}').replace('{mail}', (copy.kinds || {})[f.dataset.kind] || f.dataset.kind);
+      merrors.textContent = '';
+      if (r.ok && r.json) { merrors.hidden = true; subj.textContent = r.json.subject; mframe.srcdoc = r.json.html; return; }
+      const li = document.createElement('li');
+      li.textContent = errorText(r.json, copy.error);
+      merrors.append(li);
+      merrors.hidden = false;
+    }
+    $$('.mail-form', mailEditor).forEach((f, i) => {
+      const fmsg = f.querySelector('.form-msg');
+      const say = (t, bad) => { fmsg.textContent = t; fmsg.classList.toggle('err', !!bad); };
+      const test = f.querySelector('[data-mail-test]');
+      const testOff = test.disabled; // mails off for this webinar: the server would send the test, but it says nothing useful
+      f.addEventListener('focusin', (e) => { if (e.target.matches('input[name="subject"], textarea[name="intro"]')) lastField = e.target; });
+      f.addEventListener('input', () => { clearTimeout(mtimer); mtimer = setTimeout(() => mailPreview(f), 400); });
+      f.querySelector('[data-mail-preview]').addEventListener('click', () => {
+        mailPreview(f);
+        if (window.innerWidth < 900) document.getElementById('preview').scrollIntoView();
+      });
+      async function save(body) {
+        const buttons = $$('button', f);
+        buttons.forEach((b) => { b.disabled = true; });
+        say('');
+        try {
+          const r = await api('PATCH', `/app/api/v1/webinars/${id}/emails`, { [f.dataset.kind]: body });
+          if (!r.ok) { say(errorText(r.json, copy.error), true); return false; }
+          say(copy.saved || '');
+          return true;
+        } catch { say(offline, true); return false; } finally {
+          buttons.forEach((b) => { b.disabled = b === test && testOff; });
+        }
+      }
+      // On/off and timing (reminders: minutes before the start). Not sent when the fieldset is disabled (webinar started).
+      const UNIT = { minutes: 1, hours: 60, days: 1440 };
+      const timing = () => {
+        const fs = f.querySelector('fieldset.timing');
+        if (!fs || fs.disabled) return {};
+        const out = {};
+        const on = fs.querySelector('[data-timing="enabled"]');
+        if (on) out.enabled = on.checked;
+        const amt = fs.querySelector('[data-timing="amount"]'), unit = fs.querySelector('[data-timing="unit"]');
+        if (amt) out.offset_minutes = -Math.round(Number(amt.value) * (UNIT[unit.value] || 1));
+        return out;
+      };
+      const timing0 = JSON.stringify(timing());
+      f.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const t = text(f);
+        const tm = timing();
+        // A new time changes the "sent ... before" line and the default text: reload to show them.
+        // Timing only when it changed: a text save never touches queued reminders.
+        const moved = JSON.stringify(tm) !== timing0;
+        if (await save({ subject: t.subject.trim() ? t.subject : null, intro: t.intro.trim() ? t.intro : null, ...(moved ? tm : {}) }) && moved) location.reload();
+      });
+      const reset = f.querySelector('[data-mail-reset]');
+      if (reset) reset.addEventListener('click', async () => {
+        if (await save({ subject: null, intro: null })) location.reload(); // the texts only; timing stays as set
+      });
+      test.addEventListener('click', async () => {
+        test.disabled = true;
+        say('');
+        try {
+          const r = await api('POST', `/app/api/v1/webinars/${id}/emails/test`, { kind: f.dataset.kind });
+          if (r.ok) say((copy.test_sent || '').replace('{to}', r.json.to));
+          else say(copy[r.json && r.json.error && r.json.error.code] || errorText(r.json, copy.error), true);
+        } catch { say(offline, true); } finally { test.disabled = testOff; }
+      });
+      if (i === 0) mailPreview(f);
+    });
+    // Merge field chips: insert at the cursor of the last field used (the first subject when none yet).
+    $$('[data-merge]', mailEditor).forEach((b) => b.addEventListener('click', () => {
+      const el = lastField || mailEditor.querySelector('.mail-form input[name="subject"]');
+      const at = el.selectionStart ?? el.value.length;
+      el.value = el.value.slice(0, at) + b.dataset.merge + el.value.slice(el.selectionEnd ?? at);
+      el.focus();
+      el.setSelectionRange(at + b.dataset.merge.length, at + b.dataset.merge.length);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }));
+  }
+
   // ---------- page editor ----------
   const editor = document.getElementById('page-editor');
   if (!editor) return;
@@ -176,6 +275,10 @@
   const errors = editor.querySelector('.errors');
   const msg = form.querySelector('.form-msg');
   const lines = (s) => s.split('\n').map((x) => x.trim()).filter(Boolean);
+  // Empty means UTC on the server, while the app header shows browser-local times: start from the browser's zone,
+  // so the preview (which sends this field) and the header agree. Saved with the rest of the page.
+  const tz = form.querySelector('[data-page="timezone"]');
+  if (tz && !tz.value) { try { tz.value = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { /* stays empty = UTC */ } }
 
   // Repeatable rows (hosts, faq, fields, ctas): add from the <template>, remove per row.
   $$('[data-list]', editor).forEach((list) => {
@@ -214,9 +317,6 @@
       if (list.dataset.list === 'fields') items = items.map((f) => { if (f.type === 'text') delete f.type; if (f.type !== 'select') delete f.options; return f; });
       body[list.dataset.list] = items.length ? items : null;
     });
-    const mail = {};
-    $$('[data-mail]', form).forEach((fs) => { const o = row(fs); if (Object.keys(o).length) mail[fs.dataset.mail] = o; });
-    body.mail = Object.keys(mail).length ? mail : null;
     return body;
   }
 

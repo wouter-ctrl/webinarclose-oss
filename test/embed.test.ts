@@ -294,16 +294,16 @@ describe('join routing', () => {
     const r = await (await pubRegister(w.id, { name: 'Ann', email: 'ann@x.example' })).json();
     return { w, r, get: async (path = `/w/${w.slug}/join?r=${r.token}`) => { const res = await app.request(path); return { res, html: await res.text() }; } };
   };
-  it('before start: waiting room with the real time, calendar, no countdown; refreshes only when close', async () => {
+  it('before start: waiting room with the real time, calendar, no countdown; refreshes slowly, fast when close', async () => {
     const { get } = await setup('2026-12-03T15:00:00Z');
     const { res, html } = await get();
     expect(res.status).toBe(200);
     expect(html).toContain('datetime="2026-12-03T15:00:00.000Z"');
     expect(html).toContain('.ics');
-    expect(html).not.toContain('http-equiv="refresh"');
+    expect(html).toContain('<meta http-equiv="refresh" content="120">');
     expect(html).not.toMatch(/countdown|hurry|only \d+ seats/i);
     const soon = await setup('2026-12-01T12:10:00Z');
-    expect((await soon.get()).html).toContain('<meta http-equiv="refresh" content="30">');
+    expect((await soon.get()).html).toContain('<meta http-equiv="refresh" content="15">');
   });
   it('live: viewer player with a subscribe-only token', async () => {
     const { w, get } = await setup('2026-12-01T12:00:00Z');

@@ -1,28 +1,39 @@
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
 import type { Sql } from './db.js';
 import { err, errorLog, parseBody, type Env } from './http.js';
-import { checkoutHash, insertKey, mintKey, seal, unseal } from './keys.js';
+import { checkoutHash, hashKey, insertKey, mintKey, seal, unseal } from './keys.js';
 import { clientIpOf, limiter } from './embed.js';
 import { html } from './page.js';
-import { CURRENCY, PLANS, RECORDING_NOTICE_DAYS, RECORDING_RETENTION_DAYS, isPlan, planRefund, refundDecision, refundableUntil, type Plan } from './plans.js';
+import { CURRENCY, PLANS, PLAN_PRICE_CENTS, RECORDING_NOTICE_DAYS, RECORDING_RETENTION_DAYS, isPlan, planRefund, refundDecision, refundableUntil, type Plan } from './plans.js';
 import { TENANT_GRACE_DAYS } from './retention.js';
 import type { Config } from './app.js';
 import { enqueueAccountMail } from './mail.js';
 import { backOf, langOf } from './host.js';
+import { setCookie } from 'hono/cookie';
 import { hostCopyFor } from './host-copy.js';
-import { claimPage, sendPage, type ClaimView } from './host-views.js';
+import { claimPage, hostCsp, sendPage, signupPage, type ClaimView, type SignupState } from './host-views.js';
 import { csrfToken, currentSession, startSession } from './session.js';
+import { platformAvailable } from './agent.js';
 import { StripeError, stripeClient, stripeKeyMode, verifyStripeSignature, type PlanPrices, type StripeClient, type StripeConfig } from './stripe.js';
 
 const CLAIM_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CHECKOUT_RATE_MAX = 10; // checkout sessions per address per 10 minutes
 const CHECKOUT_RATE_WINDOW_MS = 10 * 60_000;
 
-const checkoutBody = z.object({ plan: z.enum(PLANS), email: z.email().max(320).optional() });
-// The site's plan buttons send only plan. No email on this path: a cross-site form must not be able to lock the billing email.
-const checkoutForm = z.object({ plan: z.enum(PLANS) }).strict();
+// agent_addon / agent=1: the agent add-on (Webinarclose AI) as a second line on the same subscription.
+const checkoutBody = z.object({ plan: z.enum(PLANS), email: z.email().max(320).optional(), agent_addon: z.boolean().optional() });
+// The site's plan buttons send only plan (and optionally agent=1). No email on this path: a cross-site form must not be able to lock the billing email.
+const checkoutForm = z.object({ plan: z.enum(PLANS), agent: z.literal('1').optional() }).strict();
+const addonBody = z.object({ enabled: z.boolean() }).strict();
+// /app/signup: our own form (CSRF checked by the /app/* middleware in src/host.ts). No control characters: these go to
+// Stripe metadata, the tenant name and mail greetings.
+const profileText = z.string().trim().min(1).max(100).regex(/^[^\p{Cc}]*$/u);
+const signupForm = z.object({
+  _csrf: z.string(), plan: z.enum(PLANS), agent: z.literal('1').optional(),
+  name: profileText, email: z.string().trim().toLowerCase().max(320).pipe(z.email()), company: profileText,
+}).strict();
 
 const FORM_ERRORS = {
   invalid: {
@@ -82,7 +93,8 @@ export type CheckoutRejection = 'not_subscription' | 'not_paid' | 'wrong_currenc
  * Decides whether a completed checkout session may create a tenant. Pure, so it is tested directly.
  * linePrices: the price ids on the session (Stripe line items); prices: our configured price id per plan.
  */
-export function checkCheckout(s: CheckoutSession, linePrices: string[], prices: PlanPrices): { ok: true; plan: Plan } | { ok: false; reason: CheckoutRejection } {
+export function checkCheckout(s: CheckoutSession, linePrices: string[], prices: PlanPrices, addonPrice?: string):
+  { ok: true; plan: Plan; agent: boolean } | { ok: false; reason: CheckoutRejection } {
   if (s.mode !== 'subscription') return { ok: false, reason: 'not_subscription' };
   // no_payment_required: a 100% promotion code, so the first invoice is zero.
   if (s.payment_status !== 'paid' && s.payment_status !== 'no_payment_required') return { ok: false, reason: 'not_paid' };
@@ -91,9 +103,12 @@ export function checkCheckout(s: CheckoutSession, linePrices: string[], prices: 
   if (!isPlan(plan)) return { ok: false, reason: 'unknown_plan' };
   // A promotion code lowers the amount, so the amount proves nothing. The price id says what was bought.
   // An unset price (scale is optional) never matches, not even an empty line price.
-  if (!prices[plan] || linePrices.length !== 1 || linePrices[0] !== prices[plan]) return { ok: false, reason: 'price_mismatch' };
+  // Besides the plan, at most one more line: the agent add-on (only when its price is configured).
+  const planLines = linePrices.filter((p) => !addonPrice || p !== addonPrice);
+  const agent = planLines.length < linePrices.length;
+  if (!prices[plan] || planLines.length !== 1 || planLines[0] !== prices[plan] || linePrices.length > 2) return { ok: false, reason: 'price_mismatch' };
   if (!s.id || !s.customer || !s.subscription) return { ok: false, reason: 'missing_ids' };
-  return { ok: true, plan };
+  return { ok: true, plan, agent };
 }
 
 interface StripeEvent { id: string; type: string; created: number; data: { object: Record<string, unknown> } }
@@ -111,6 +126,9 @@ const bump = (tx: Sql | TransactionSql, subId: string, at: Date) => tx`
   update tenants set stripe_event_at = greatest(coalesce(stripe_event_at, ${at}), ${at}) where stripe_subscription_id = ${subId}`;
 
 const DAY_MS = 86_400_000;
+/** agent_addon_since: kept while the add-on stays on, set when it turns on, cleared when it turns off. */
+const addonSince = (tx: Sql | TransactionSql, plan: string, at: Date) =>
+  plan === 'included' ? tx`agent_addon_since = coalesce(agent_addon_since, ${at})` : tx`agent_addon_since = null`;
 
 /**
  * Plan change: every recording gets the expiry of the new plan (created_at + days, src/plans.ts; null = kept while
@@ -150,12 +168,14 @@ const invoiceSubscription = (o: Record<string, unknown>): string | undefined => 
   return typeof v === 'string' ? v : typeof v === 'object' && v && typeof (v as { id?: unknown }).id === 'string' ? (v as { id: string }).id : undefined;
 };
 
-export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, 'stripe' | 'livekitUrl' | 'trustProxy'>, deps: { stripe?: StripeClient; now?: () => Date }) {
+export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, 'stripe' | 'livekitUrl' | 'trustProxy' | 'agent'>, deps: { stripe?: StripeClient; now?: () => Date }) {
   const cfg: StripeConfig | undefined = appCfg.stripe;
   const stripe = deps.stripe ?? (cfg ? stripeClient(cfg) : undefined);
   const now = deps.now ?? (() => new Date());
   const notConfigured = (c: Parameters<typeof err>[0]) => err(c, 503, 'billing_not_configured', 'Stripe billing is not configured on this server');
   const checkouts = limiter(CHECKOUT_RATE_MAX, CHECKOUT_RATE_WINDOW_MS);
+  /** The add-on is only offered when its price is set and the paid AI can actually run on this server. */
+  const addonSellable = () => !!cfg?.agentAddonPrice && platformAvailable(appCfg.agent);
 
   // Public: starts a Stripe Checkout for a plan. The webhook below does the provisioning.
   // JSON answers 201 {checkout_url}. A plain HTML form post (urlencoded, exactly one `plan`) gets a 303 to Stripe,
@@ -179,9 +199,10 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
       // A repeated key arrives as an array, which fails z.enum: duplicates are a 400, never "last one wins".
       const parsed = checkoutForm.safeParse(form);
       if (!parsed.success) return page('invalid', 400);
-      if (!cfg.prices[parsed.data.plan]) return page('plan_unavailable', 503);
+      const agent = parsed.data.agent === '1';
+      if (!cfg.prices[parsed.data.plan] || (agent && !addonSellable())) return page('plan_unavailable', 503);
       try {
-        const s = await stripe.createCheckoutSession(parsed.data.plan);
+        const s = await stripe.createCheckoutSession(parsed.data.plan, undefined, agent);
         return c.redirect(s.url, 303);
       } catch (e) {
         console.error(...errorLog(e));
@@ -191,8 +212,68 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
     const body = await parseBody(c, checkoutBody);
     if (!body.ok) return body.res;
     if (!cfg.prices[body.data.plan]) return err(c, 503, 'plan_unavailable', `The ${body.data.plan} plan is not available on this server yet`);
-    const s = await stripe.createCheckoutSession(body.data.plan, body.data.email);
+    if (body.data.agent_addon && !addonSellable()) return err(c, 503, 'addon_unavailable', 'The agent add-on is not available on this server yet');
+    const s = await stripe.createCheckoutSession(body.data.plan, body.data.email, !!body.data.agent_addon);
     return c.json({ checkout_url: s.url }, 201);
+  });
+
+  // Signup: the profile (name, email, company) before Stripe Checkout, so the account is named and the email prefilled.
+  // GET ?plan=starter (and agent=1, lang=nl from the site's plan buttons). POST validates, then 303 to Stripe.
+  const sellable = () => PLANS.filter((p) => !!cfg?.prices[p]).map((id) => ({ id, cents: PLAN_PRICE_CENTS[id] }));
+  const signupView = (c: Context, s: SignupState, status: 200 | 400 | 429 | 500 = 200, lang = langOf(c)) => {
+    c.header('Cache-Control', 'no-store');
+    // The language toggle returns here: without lang=, or the query would switch the language right back.
+    const back = new URL(c.req.url);
+    back.searchParams.delete('lang');
+    const res = sendPage(c, appCfg.livekitUrl, signupPage({ lang, t: hostCopyFor(lang), csrf: csrfToken(c), back: back.pathname + back.search }, sellable(), s), status);
+    // Browsers apply form-action to the redirect after a form post too: the form ends at Stripe Checkout.
+    res.headers.set('Content-Security-Policy', hostCsp(appCfg.livekitUrl).replace("form-action 'self'", "form-action 'self' https://checkout.stripe.com"));
+    return res;
+  };
+  app.get('/app/signup', async (c) => {
+    if (!stripe || !cfg || !sellable().length) { c.header('Cache-Control', 'no-store'); return c.html(checkoutErrorPage('not_configured'), 503); }
+    const qlang = c.req.query('lang');
+    if (qlang === 'en' || qlang === 'nl') {
+      // The site's Dutch pages link with lang=nl: remember it like the language toggle does, so the POST and /app keep it.
+      setCookie(c, 'wc_lang', qlang, { httpOnly: true, secure: true, sameSite: 'Lax', path: '/', maxAge: 365 * 24 * 3600 });
+    }
+    const q = c.req.query('plan');
+    const plan = sellable().find((p) => p.id === q)?.id ?? sellable()[0]!.id;
+    return signupView(c, { plan, agent: c.req.query('agent') === '1' && addonSellable() }, 200, qlang === 'en' || qlang === 'nl' ? qlang : langOf(c));
+  });
+  app.post('/app/signup', async (c) => {
+    if (!stripe || !cfg || !sellable().length) { c.header('Cache-Control', 'no-store'); return c.html(checkoutErrorPage('not_configured'), 503); }
+    const f = await c.req.parseBody();
+    const str = (k: string) => (typeof f[k] === 'string' ? (f[k] as string).slice(0, 400) : undefined);
+    const t = hostCopyFor(langOf(c));
+    const back: SignupState = { plan: str('plan') ?? 'starter', agent: str('agent') === '1', name: str('name'), email: str('email'), company: str('company') };
+    const ip = clientIpOf(c, appCfg.trustProxy);
+    if (checkouts.over(ip)) {
+      c.header('Retry-After', String(CHECKOUT_RATE_WINDOW_MS / 1000));
+      return signupView(c, { ...back, notice: t.login_rate }, 429);
+    }
+    const parsed = signupForm.safeParse(f);
+    const errors: SignupState['errors'] = {};
+    if (!parsed.success) {
+      for (const i of parsed.error.issues) {
+        const k = i.path[0];
+        if (k === 'name' || k === 'email' || k === 'company' || k === 'plan') errors[k] = t[`su_err_${k}`];
+      }
+      // Only unknown or missing hidden fields failed (a stale or tampered form): say so instead of an empty error.
+      return signupView(c, { ...back, errors, notice: Object.keys(errors).length ? undefined : FORM_ERRORS.invalid[langOf(c)] }, 400);
+    }
+    const d = parsed.data;
+    const agent = d.agent === '1';
+    if (!cfg.prices[d.plan]) return signupView(c, { ...back, errors: { plan: t.su_err_plan } }, 400);
+    if (agent && !addonSellable()) return signupView(c, { ...back, agent: false, notice: FORM_ERRORS.plan_unavailable[langOf(c)] }, 400);
+    checkouts.hit(ip);
+    try {
+      const s = await stripe.createCheckoutSession(d.plan, d.email, agent, { name: d.name, company: d.company, lang: langOf(c) });
+      return c.redirect(s.url, 303);
+    } catch (e) {
+      console.error(...errorLog(e));
+      return signupView(c, { ...back, notice: FORM_ERRORS.stripe[langOf(c)] }, 500);
+    }
   });
 
   const CLAIM_TRIES = 40;
@@ -228,7 +309,15 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
     if (result === 'claim_expired') return wantsJson ? err(c, 410, 'claim_expired', 'The claim link expired; contact support for a new key') : view({ kind: 'claim_expired' }, 410);
     // A browser that is already logged in keeps its session: a GET carries no CSRF token, so someone else's claim link
     // must not silently switch it to their tenant (login CSRF), nor replace a session of the same tenant.
-    if (!(await currentSession(c, sql, now()))) await startSession(c, sql, result.tenant_id, 'claim', now());
+    // A browser without a session lands in the dashboard, logged in. The key goes along once, sealed with the new
+    // session token (only its hash is in the table), and the dashboard shows it folded away for developers.
+    if (!(await currentSession(c, sql, now()))) {
+      const token = await startSession(c, sql, result.tenant_id, 'claim', now());
+      if (!wantsJson) {
+        await sql`update app_sessions set welcome_key_sealed = ${seal(result.api_key, token)} where token_hash = ${hashKey(token)}`;
+        return c.redirect('/app', 303);
+      }
+    }
     const { mailed, ...data } = result;
     if (wantsJson) return c.json({ ...data, note: 'Shown once. Only its sha256 hash is stored.' });
     return view({ kind: 'key', apiKey: result.api_key, plan: result.plan, mailed }, 200);
@@ -267,7 +356,7 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
 
       if (event.type === 'checkout.session.completed') {
         const s = obj as unknown as CheckoutSession;
-        const check = checkCheckout(s, linePrices, cfg.prices);
+        const check = checkCheckout(s, linePrices, cfg.prices, cfg.agentAddonPrice);
         if (!check.ok) {
           await tx`insert into events (type, payload) values ('stripe_checkout_rejected', ${tx.json({ session: s.id, reason: check.reason })})`;
           return { ignored: true, reason: check.reason };
@@ -275,26 +364,31 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
         const [existing] = await tx`select id from tenants where stripe_subscription_id = ${s.subscription!}`;
         if (existing) return { tenant_id: existing.id as string, provisioned: false };
         const email = s.customer_details?.email ?? s.customer_email ?? null;
+        // From /app/signup (src/stripe.ts createCheckoutSession profile). Set by our server, read from the signed event.
+        const meta = s.metadata ?? {};
+        const company = meta.company?.trim().slice(0, 100) || null;
+        const contact = meta.contact_name?.trim().slice(0, 100) || null;
+        const lang = meta.lang === 'nl' ? 'nl' : 'en';
         const [t] = await tx<{ id: string }[]>`
-          insert into tenants (name, plan, billing_status, billing_email, stripe_customer_id, stripe_subscription_id,
-                               stripe_checkout_hash, paid_at)
-          values (${s.customer_details?.name || email || 'Stripe customer'}, ${check.plan}, 'active', ${email},
-                  ${s.customer!}, ${s.subscription!}, ${checkoutHash(s.id)}, ${new Date(event.created * 1000)})
+          insert into tenants (name, contact_name, plan, billing_status, billing_email, stripe_customer_id, stripe_subscription_id,
+                               stripe_checkout_hash, paid_at, agent_plan, agent_addon_since)
+          values (${company || s.customer_details?.name || email || 'Stripe customer'}, ${contact}, ${check.plan}, 'active', ${email},
+                  ${s.customer!}, ${s.subscription!}, ${checkoutHash(s.id)}, ${new Date(event.created * 1000)}, ${check.agent ? 'included' : 'none'}, ${check.agent ? at : null})
           returning id`;
         const mode = stripeKeyMode(cfg.secretKey); // a sandbox purchase gets a wc_test_ key
         const key = mintKey(mode);
         await insertKey(tx as unknown as Sql, t!.id, key, mode);
         await tx`insert into key_claims (checkout_hash, tenant_id, sealed, expires_at)
                  values (${checkoutHash(s.id)}, ${t!.id}, ${seal(key, s.id)}, ${new Date(now().getTime() + CLAIM_TTL_MS)})`;
-        await tx`insert into events (tenant_id, type, payload) values (${t!.id}, 'tenant_provisioned', ${tx.json({ plan: check.plan })})`;
+        await tx`insert into events (tenant_id, type, payload) values (${t!.id}, 'tenant_provisioned', ${tx.json({ plan: check.plan, agent_addon: check.agent })})`;
         // Welcome mail with a link to log in to the dashboard. Never the key.
-        if (email) await enqueueAccountMail(tx as unknown as Sql, { tenantId: t!.id, kind: 'welcome', to: email.toLowerCase() }, now());
+        if (email) await enqueueAccountMail(tx as unknown as Sql, { tenantId: t!.id, kind: 'welcome', to: email.toLowerCase(), lang }, now());
         return { tenant_id: t!.id, provisioned: true };
       }
 
       if (event.type === 'customer.subscription.deleted') {
         const [t] = await tx<{ id: string }[]>`
-          update tenants set billing_status = 'canceled', past_due_since = null, stripe_event_at = ${at}
+          update tenants set billing_status = 'canceled', past_due_since = null, stripe_event_at = ${at}, agent_plan = 'none', agent_addon_since = null
           where stripe_subscription_id = ${String(obj.id)} and billing_status in ('active', 'trialing', 'past_due', 'unpaid') returning id`;
         // Keys stay: the billing gate makes /v1 read-only (402 on writes), so the tenant can still export. A refund revokes them.
         if (t) await tx`insert into events (tenant_id, type, payload) values (${t.id}, 'billing_updated', ${tx.json({ billing_status: 'canceled' })})`;
@@ -304,16 +398,26 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
 
       // Lifecycle events below only apply when newer than the last one applied (Stripe does not guarantee order),
       // and never touch refunded, canceled or manual tenants.
-      if (event.type === 'customer.subscription.updated') {
+      // created: normally before checkout.session.completed made the tenant (then it matches no row); handled the same
+      // way so the add-on and the plan are right whichever arrives first.
+      if (event.type === 'customer.subscription.updated' || event.type === 'customer.subscription.created') {
         const sub = obj as { id?: string; status?: string; items?: { data?: { price?: { id?: string } | null }[] } };
         const status = SUB_STATUS[sub.status ?? ''] ?? null;
-        const items = sub.items?.data ?? [];
+        const all = sub.items?.data ?? [];
+        // The agent add-on (STRIPE_PRICE_AGENT_ADDON) is its own item on the same subscription: it sets agent_plan and is
+        // not a plan price. Without a configured add-on price nothing matches and agent_plan stays as it is.
+        const isAddon = (i: { price?: { id?: string } | null }) => !!cfg.agentAddonPrice && i.price?.id === cfg.agentAddonPrice;
+        const items = all.filter((i) => !isAddon(i));
+        // A cancel that arrives as updated(status canceled) also ends the add-on.
+        const agentPlan = sub.status === 'canceled' ? 'none' : cfg.agentAddonPrice && all.length ? (all.some(isAddon) ? 'included' : 'none') : null;
         // Plan change in the portal = another price. A price we do not know never keeps a pricier plan: starter, and logged.
         // An unset price (scale is optional) must not match an item without a price id (undefined === undefined).
         const known = items.length === 1 ? PLANS.find((p) => !!cfg.prices[p] && cfg.prices[p] === items[0]!.price?.id) ?? null : null;
         const unknownPrice = items.length > 0 && !known;
         const plan = known ?? (unknownPrice ? 'starter' : null);
         if (unknownPrice) await tx`insert into events (type, payload) values ('billing_unknown_price', ${tx.json({ subscription: sub.id ?? null })})`;
+        if (agentPlan) await tx`update tenants set agent_plan = ${agentPlan}, ${addonSince(tx, agentPlan, at)} where stripe_subscription_id = ${String(sub.id)}
+          and billing_status in ('active', 'trialing', 'past_due', 'unpaid') and (stripe_event_at is null or stripe_event_at <= ${at})`;
         if (!status && !plan) { await bump(tx, String(sub.id), at); return { ignored: true }; }
         const [before] = await tx<{ plan: Plan | null; billing_status: string }[]>`
           select plan, billing_status from tenants where stripe_subscription_id = ${String(sub.id)} for update`;
@@ -359,8 +463,8 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
   const loadTenant = async (id: string) => {
     const [t] = await sql<{
       plan: Plan | null; billing_status: string; paid_at: Date | null; refunded_at: Date | null;
-      stripe_customer_id: string | null; stripe_subscription_id: string | null;
-    }[]>`select plan, billing_status, paid_at, refunded_at, stripe_customer_id, stripe_subscription_id from tenants where id = ${id}`;
+      stripe_customer_id: string | null; stripe_subscription_id: string | null; agent_plan: string;
+    }[]>`select plan, billing_status, paid_at, refunded_at, stripe_customer_id, stripe_subscription_id, agent_plan from tenants where id = ${id}`;
     return t!;
   };
 
@@ -370,7 +474,55 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
       plan: t.plan, billing_status: t.billing_status, paid_at: t.paid_at, refunded_at: t.refunded_at,
       refundable_until: t.paid_at ? refundableUntil(t.paid_at) : null,
       refund: refundDecision(t, now()),
+      agent_plan: t.agent_plan, agent_addon_available: addonSellable() && !!t.stripe_subscription_id,
     });
+  });
+
+  // The agent add-on (Webinarclose AI) on or off for the running subscription, from Settings > Billing. Only the
+  // configured add-on price is ever added or removed: no product or price is created, the plan item is never touched.
+  app.post('/v1/billing/agent-addon', async (c) => {
+    if (!stripe || !cfg) return notConfigured(c);
+    const body = await parseBody(c, addonBody);
+    // Adding needs a paid AI that can run here; removing always works (security review M2).
+    if (!cfg.agentAddonPrice || (body.ok && body.data.enabled && !addonSellable())) return err(c, 503, 'addon_unavailable', 'The agent add-on is not available on this server');
+    if (!body.ok) return body.res;
+    const tenantId = c.var.tenantId;
+    const t = await loadTenant(tenantId);
+    if (!t.stripe_subscription_id) return err(c, 409, 'not_stripe_tenant', 'This account is not billed through Stripe');
+    // Adding is a new charge: only on a subscription in good standing. Removing always works.
+    if (body.data.enabled && t.billing_status !== 'active' && t.billing_status !== 'trialing') {
+      return err(c, 409, 'billing_not_active', 'Fix billing first; the add-on can only be added to an active subscription');
+    }
+    try {
+      const items = await stripe.getSubscriptionItems(t.stripe_subscription_id);
+      const addon = items.find((i) => i.price === cfg.agentAddonPrice);
+      if (body.data.enabled && !addon) {
+        // Same items and same number of earlier switches = same key: a double click adds the item once, but adding
+        // again after a removal is a new key (a replayed Stripe answer would turn the add-on on without a charge).
+        const [n] = await sql<{ n: number }[]>`select count(*)::int as n from events where tenant_id = ${tenantId} and type = 'agent_addon'`;
+        try {
+          await stripe.addAgentAddon(t.stripe_subscription_id, `wc-agent-addon-${t.stripe_subscription_id}-${n!.n}-${items.map((i) => i.id).sort().join('.')}`);
+        } catch (e) {
+          // 409: the same key is in flight (a double click). The read back below decides.
+          if (!(e instanceof StripeError && e.status === 409)) throw e;
+        }
+        // Read back: only an item that is really on the subscription turns the add-on on.
+        if (!(await stripe.getSubscriptionItems(t.stripe_subscription_id)).some((i) => i.price === cfg.agentAddonPrice)) {
+          return err(c, 502, 'stripe_error', 'Stripe did not confirm the add-on; nothing was turned on');
+        }
+      } else if (!body.data.enabled && addon) await stripe.removeSubscriptionItem(addon.id);
+    } catch (e) {
+      if (e instanceof StripeError && e.status === 402) return err(c, 409, 'payment_failed', 'The payment for the add-on did not go through; nothing was added');
+      if (e instanceof StripeError) { console.error(...errorLog(e)); return err(c, 502, 'stripe_error', 'The payment provider did not accept the change; try again later'); }
+      throw e;
+    }
+    // Stripe answered: set it now (the subscription.updated webhook that follows says the same).
+    const agent_plan = body.data.enabled ? 'included' : 'none';
+    await sql.begin(async (tx) => {
+      await tx`update tenants set agent_plan = ${agent_plan}, ${addonSince(tx, agent_plan, now())} where id = ${tenantId} and billing_status in ('active', 'trialing', 'past_due', 'unpaid')`;
+      await tx`insert into events (tenant_id, type, payload) values (${tenantId}, 'agent_addon', ${tx.json({ enabled: body.data.enabled })})`;
+    });
+    return c.json({ agent_plan });
   });
 
   // Stripe Billing Portal: update the card, change plan, cancel. Plan and status changes come back as webhooks.
@@ -395,7 +547,7 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
     const decision = refundDecision(t, now());
     if (decision !== 'eligible') return err(c, 409, decision, `Refund not possible: ${decision}`);
     try {
-      const plan = planRefund(t.plan!, await stripe.listCharges(t.stripe_customer_id!));
+      const plan = planRefund(t.plan!, await stripe.listCharges(t.stripe_customer_id!), cfg?.agentAddonPrice ? cfg.agentAddonCents ?? 0 : 0);
       if (!plan.ok) {
         await sql`insert into events (tenant_id, type, payload) values (${tenantId}, 'refund_needs_review', ${sql.json({ reason: plan.reason })})`;
         return err(c, 409, 'refund_needs_review', 'This refund needs a manual check; nothing was refunded', { reason: plan.reason });
@@ -403,7 +555,7 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
       for (const ch of plan.charges) await stripe.refundCharge(ch.id);
       await stripe.cancelSubscription(t.stripe_subscription_id!);
       await sql.begin(async (tx) => {
-        await tx`update tenants set billing_status = 'refunded', refunded_at = ${now()} where id = ${tenantId}`;
+        await tx`update tenants set billing_status = 'refunded', refunded_at = ${now()}, agent_plan = 'none', agent_addon_since = null where id = ${tenantId}`;
         await tx`update api_keys set revoked_at = now() where tenant_id = ${tenantId} and revoked_at is null`;
         await capRecordingExpiry(tx, tenantId, now());
         await tx`insert into events (tenant_id, type, payload)

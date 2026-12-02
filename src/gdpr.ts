@@ -58,7 +58,7 @@ const EXPORT_TABLES: ExportTable[] = [
 ];
 const TENANT_COLS = ['id', 'name', 'created_at', 'plan', 'billing_status', 'billing_email', 'paid_at', 'refunded_at',
   'stripe_customer_id', 'stripe_subscription_id', 'publishable_key', 'allowed_origins', 'deletion_requested_at',
-  'hide_badge', 'past_due_since'];
+  'hide_badge', 'past_due_since', 'mail_from_name', 'mail_reply_to', 'mail_footer', 'mail_schedule', 'page_defaults'];
 
 /** The GDPR erasures, which pass the billing gate (src/app.ts): personal data can be deleted whatever the billing state. */
 export const gdprWrite = (method: string, path: string): boolean =>

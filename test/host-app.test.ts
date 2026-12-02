@@ -25,6 +25,7 @@ const cfg: Config = {
 };
 const PORTAL_URL = 'https://billing.stripe.com/p/session/test_portal1';
 let portalDown = false;
+let checkoutDown = false;
 // Fake Stripe: the checkout line items (and the billing portal session for the account page) (the webhook checks the plan's price id, #14); nothing else is reachable.
 const stripeCalls: { route: string; body: URLSearchParams }[] = [];
 const noNetwork: typeof fetch = async (input, init) => {
@@ -33,6 +34,10 @@ const noNetwork: typeof fetch = async (input, init) => {
   stripeCalls.push({ route, body: new URLSearchParams(String(init?.body ?? '')) });
   const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, headers: { 'Content-Type': 'application/json' } });
   if (/^GET \/v1\/checkout\/sessions\/cs_\w+\/line_items$/.test(route)) return json({ data: [{ price: { id: 'price_pro' } }] });
+  if (route === 'POST /v1/checkout/sessions') {
+    if (checkoutDown) return new Response(JSON.stringify({ error: { code: 'api_error', message: 'down' } }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+    return json({ id: 'cs_test_signup1', url: 'https://checkout.stripe.com/c/pay/cs_test_signup1' });
+  }
   if (route === 'POST /v1/billing_portal/sessions') {
     if (portalDown) return new Response(JSON.stringify({ error: { code: 'api_error', message: 'down' } }), { status: 500, headers: { 'Content-Type': 'application/json' } });
     return json({ id: 'bps_test1', url: PORTAL_URL });
@@ -56,6 +61,7 @@ beforeEach(async () => {
   clock = new Date('2026-12-01T10:00:00Z');
   stripeCalls.length = 0;
   portalDown = false;
+  checkoutDown = false;
   // A fresh app per test: the login rate limiters live in memory per app.
   app = createApp(sql, cfg, { stripe: stripeClient(cfg.stripe!, noNetwork), now: () => clock, rooms: { deleteRoom: async () => {} } });
   await sql`truncate tenants, events cascade`;
@@ -401,6 +407,42 @@ describe('CSRF on state-changing /app requests', () => {
   });
 });
 
+describe('header and login links', () => {
+  it('logged out: logo to the website and no purchase wording, en and nl', async () => {
+    const b = browser();
+    const en = await (await b.get('/app/login')).text();
+    expect(en).toContain('<a class="logo" href="https://site.example">');
+    expect(en).toContain('For developers and agents. Paste an admin API key.');
+    expect(en).toContain('<details class="card narrow login-key">'); // folded: e-mail link is the main route
+    await b.post('/app/lang', { lang: 'nl', back: '/app/login' });
+    const nl = await (await b.get('/app/login')).text();
+    expect(nl).toContain('Voor developers en agents. Plak een admin-API-sleutel.');
+    for (const h of [en, nl]) expect(h).not.toMatch(/purchase|aankoop/);
+  });
+
+  it('logged in: logo to /app, the language toggle comes after Log out', async () => {
+    const a = await loginWithKey(keyA);
+    const html = await (await a.get('/app')).text();
+    expect(html).toContain('<a class="logo" href="/app">');
+    const nav = html.slice(html.indexOf('<nav class="nav"'), html.indexOf('</nav>'));
+    expect(nav.indexOf('action="/app/logout"')).toBeGreaterThan(nav.indexOf('href="/app/account"'));
+    expect(nav.indexOf('action="/app/lang"')).toBeGreaterThan(nav.indexOf('action="/app/logout"'));
+  });
+});
+
+describe('registrants table on phones', () => {
+  it('every cell carries its column label, so the table can stack into cards under 600px', async () => {
+    const w = await newWebinar(keyA);
+    expect((await v1('POST', `/v1/webinars/${w.id}/registrations`, keyA, { email: 'ann@x.example', name: 'Ann' })).status).toBe(201);
+    const a = await loginWithKey(keyA);
+    const html = await (await a.get(`/app/webinars/${w.id}/registrants`)).text();
+    expect(html).toContain('<div class="table-wrap table-wrap--stack"><table id="reg-table" class="stack">');
+    const row = html.slice(html.indexOf('<tr data-search='), html.indexOf('</tr>', html.indexOf('<tr data-search=')));
+    const t = HOST_COPY.en;
+    for (const l of [t.col_name, t.col_email, t.col_source, t.col_registered, t.col_watched]) expect(row).toContain(`<td data-label="${l}">`);
+  });
+});
+
 describe('language toggle', () => {
   it('posts the current page as back and returns there', async () => {
     const w = await newWebinar(keyA);
@@ -424,7 +466,8 @@ describe('language toggle', () => {
   it('is hidden on the claim key view and present on the other claim views', async () => {
     expect(await (await browser().get(`/billing/claim?session_id=${SESSION_ID}`)).text()).toContain('action="/app/lang"');
     await provisionViaStripe();
-    expect(await (await browser().get(`/billing/claim?session_id=${SESSION_ID}`)).text()).not.toContain('action="/app/lang"');
+    // the key view is only rendered for a browser that is already logged in (a fresh one goes to /app)
+    expect(await (await (await loginWithKey(keyA)).get(`/billing/claim?session_id=${SESSION_ID}`)).text()).not.toContain('action="/app/lang"');
   });
 });
 
@@ -441,7 +484,9 @@ describe('API key login fallback', () => {
 
   it('refuses an unknown key with 401 and no session', async () => {
     const b = browser();
-    expect((await b.post('/app/login/key', { api_key: 'wc_test_thiskeydoesnotexist' })).status).toBe(401);
+    const res = await b.post('/app/login/key', { api_key: 'wc_test_thiskeydoesnotexist' });
+    expect(res.status).toBe(401);
+    expect(await res.text()).toContain('<details class="card narrow login-key" open>'); // the error stays visible
     expect(b.jar.has(SESSION_COOKIE)).toBe(false);
   });
 
@@ -467,7 +512,7 @@ describe('sessions', () => {
     const a1 = await loginWithKey(keyA);
     const a2 = await loginWithKey(keyA);
     const b = await loginWithKey(keyB);
-    expect(await (await a1.get('/app/account')).text()).toContain('action="/app/logout-all"');
+    expect(await (await a1.get('/app/settings/privacy')).text()).toContain('action="/app/logout-all"');
     const res = await a1.post('/app/logout-all');
     expect(res.status).toBe(303);
     expect(res.headers.get('Location')).toBe('/app/login');
@@ -500,12 +545,12 @@ describe('sessions', () => {
 
 let evSeq = 0;
 const SESSION_ID = 'cs_test_hostapp1234567';
-const provisionViaStripe = async (email: string | null = 'buyer@example.com') => {
+const provisionViaStripe = async (email: string | null = 'buyer@example.com', metadata: Record<string, string> = {}) => {
   const body = JSON.stringify({
     id: `evt_host_${evSeq++}`, type: 'checkout.session.completed', created: Math.floor(clock.getTime() / 1000),
     data: { object: {
       id: SESSION_ID, object: 'checkout.session', mode: 'subscription', payment_status: 'paid', currency: 'eur',
-      amount_subtotal: 1500, amount_total: 1905, customer: 'cus_H1', subscription: 'sub_H1', metadata: { plan: 'pro' },
+      amount_subtotal: 1500, amount_total: 1905, customer: 'cus_H1', subscription: 'sub_H1', metadata: { plan: 'pro', ...metadata },
       customer_details: { email, name: 'Buyer BV' },
     } },
   });
@@ -513,35 +558,55 @@ const provisionViaStripe = async (email: string | null = 'buyer@example.com') =>
   expect(await res.json()).toMatchObject({ provisioned: true });
 };
 const claimKey = (html: string) => html.match(/<textarea id="claim-key"[^>]*>(wc_test_[^<]+)<\/textarea>/)![1]!; // multiline copy box
+const welcomeKey = (html: string) => html.match(/<textarea id="welcome-key"[^>]*>(wc_test_[^<]+)<\/textarea>/)![1]!;
+/** A fresh browser opens the claim link: it is logged in, sent to /app, and the dashboard shows the key once. */
+const claimInBrowser = async (b = browser()) => {
+  const res = await b.get(`/billing/claim?session_id=${SESSION_ID}`);
+  expect(res.status).toBe(303);
+  expect(res.headers.get('Location')).toBe('/app');
+  const html = await (await b.get('/app')).text();
+  return { b, html, key: welcomeKey(html) };
+};
 
 describe('claim page (HTML)', () => {
-  it('shows the key once in a copy box with a copy button', async () => {
+  it('logs a fresh browser in and shows the key once on the dashboard, folded in a copy box', async () => {
     await provisionViaStripe();
-    const res = await browser().get(`/billing/claim?session_id=${SESSION_ID}`);
-    expect(res.status).toBe(200);
-    expect(res.headers.get('Content-Type')).toMatch(/^text\/html/);
-    const html = await res.text();
-    const key = claimKey(html);
+    const { b, html, key } = await claimInBrowser();
     expect((await sql`select key_hash from api_keys where tenant_id <> ${tenantA} and tenant_id <> ${tenantB}`).map((r) => r.key_hash)).toEqual([hashKey(key)]);
-    expect(html).toContain('data-copy="claim-key"');
+    expect(html).toContain('<details class="welcome-key">');
+    expect(html).toContain('data-copy="welcome-key"');
+    expect(html).toContain(HOST_COPY.en.welcome_cta);
+    expect(b.jar.has(SESSION_COOKIE)).toBe(true);
+    expect(await sql`select welcome_key_sealed from app_sessions where via = 'claim'`).toEqual([{ welcome_key_sealed: null }]); // taken on first read
+    const again = await (await b.get('/app')).text();
+    expect(again).not.toContain(key);
+    expect(again).not.toContain('welcome-key');
+  });
+
+  it('never stores the key readable: the flash is sealed with the cookie token', async () => {
+    await provisionViaStripe();
+    const b = browser();
+    await b.get(`/billing/claim?session_id=${SESSION_ID}`);
+    const [row] = await sql<{ welcome_key_sealed: string }[]>`select welcome_key_sealed from app_sessions where via = 'claim'`;
+    expect(row!.welcome_key_sealed).toBeTruthy();
+    expect(row!.welcome_key_sealed).not.toMatch(/wc_(live|test)_/);
+    // another browser with no cookie cannot get it
+    expect((await browser().get('/app')).status).toBe(302);
   });
 
   it('has an MCP snippet with the remote URL and the key as Bearer token', async () => {
     await provisionViaStripe();
-    const html = await (await browser().get(`/billing/claim?session_id=${SESSION_ID}`)).text();
-    const key = claimKey(html);
-    const snippet = html.match(/<textarea id="claim-mcp"[^>]*>([\s\S]*?)<\/textarea>/)![1]!.replaceAll('&quot;', '"');
+    const { html, key } = await claimInBrowser();
+    const snippet = html.match(/<textarea id="welcome-mcp"[^>]*>([\s\S]*?)<\/textarea>/)![1]!.replaceAll('&quot;', '"');
     expect(JSON.parse(snippet)).toEqual({ mcpServers: { webinarclose: { type: 'http', url: MCP_URL, headers: { Authorization: `Bearer ${key}` } } } });
-    expect(html).toContain('data-copy="claim-mcp"');
+    expect(html).toContain('data-copy="welcome-mcp"');
   });
 
-  it('links to the dashboard and logs the buyer in', async () => {
-    await provisionViaStripe();
-    const b = browser();
-    const html = await (await b.get(`/billing/claim?session_id=${SESSION_ID}`)).text();
-    expect(html).toContain('href="/app"');
-    expect(b.jar.has(SESSION_COOKIE)).toBe(true);
-    expect((await b.get('/app')).status).toBe(200);
+  it('greets the buyer by the name from the signup form', async () => {
+    await provisionViaStripe('buyer@example.com', { contact_name: 'Jan de Vries', company: 'Jan BV', lang: 'nl' });
+    const { html } = await claimInBrowser();
+    expect(html).toContain('Welcome, Jan de Vries');
+    expect(await sql`select name, contact_name from tenants where contact_name is not null`).toEqual([{ name: 'Jan BV', contact_name: 'Jan de Vries' }]);
   });
 
   it('the not-ready page refreshes itself with a try counter and shows no key', async () => {
@@ -562,12 +627,12 @@ describe('claim page (HTML)', () => {
     expect(html).toContain(HOST_COPY.en.claim_slow);
     expect(html).toContain(`href="/billing/claim?session_id=${SESSION_ID}"`);
     await provisionViaStripe();
-    expect((await browser().get(`/billing/claim?session_id=${SESSION_ID}`)).status).toBe(200); // the link then works
+    expect((await browser().get(`/billing/claim?session_id=${SESSION_ID}`)).status).toBe(303); // the link then works
   });
 
   it('a second visit does not show the key again (410)', async () => {
     await provisionViaStripe();
-    const key = claimKey(await (await browser().get(`/billing/claim?session_id=${SESSION_ID}`)).text());
+    const { key } = await claimInBrowser();
     const again = await browser().get(`/billing/claim?session_id=${SESSION_ID}`);
     expect(again.status).toBe(410);
     const html = await again.text();
@@ -575,10 +640,11 @@ describe('claim page (HTML)', () => {
     expect(html).not.toMatch(/<meta http-equiv="refresh"/);
   });
 
-  it('serves HTML when the browser accepts both HTML and JSON', async () => {
+  it('treats a browser that accepts both HTML and JSON as a browser (redirect, no JSON key)', async () => {
     await provisionViaStripe();
     const res = await browser().get(`/billing/claim?session_id=${SESSION_ID}`, { Accept: 'text/html,application/json;q=0.9' });
-    expect(res.headers.get('Content-Type')).toMatch(/^text\/html/);
+    expect(res.status).toBe(303);
+    expect(await res.text()).not.toMatch(/wc_(live|test)_/);
   });
 
   it('answers JSON to curl and scripts (Accept */* or none), the old API contract', async () => {
@@ -600,7 +666,7 @@ describe('claim page (HTML)', () => {
     expect(claimKey(await res.text())).toMatch(/^wc_test_/);
     expect(b.jar.get(SESSION_COOKIE)).toBe(before);
     expect(await sql`select * from app_sessions where via = 'claim'`).toHaveLength(0);
-    expect(await (await b.get('/app/account')).text()).toContain('Tenant A');
+    expect(await (await b.get('/app/settings')).text()).toContain('Tenant A');
   });
 
   it('a malformed session_id gets a 400 page', async () => {
@@ -613,7 +679,7 @@ describe('claim page (HTML)', () => {
 describe('welcome mail', () => {
   it('is queued at provisioning and contains a login link but never the key', async () => {
     await provisionViaStripe();
-    const key = claimKey(await (await browser().get(`/billing/claim?session_id=${SESSION_ID}`)).text());
+    const { key } = await claimInBrowser();
     const mails = await drainMail();
     const welcome = mails.filter((m) => m.to === 'buyer@example.com');
     expect(welcome).toHaveLength(1);
@@ -623,9 +689,113 @@ describe('welcome mail', () => {
     expect(JSON.stringify(welcome[0])).not.toMatch(/wc_(live|test)_/);
   });
 
+  it('is Dutch when the signup was Dutch', async () => {
+    await provisionViaStripe('buyer@example.com', { contact_name: 'Jan', company: 'Jan BV', lang: 'nl' });
+    expect(await sql`select lang from mail_outbox where kind = 'welcome'`).toEqual([{ lang: 'nl' }]);
+  });
+
   it('is not queued when Stripe gave no email', async () => {
     await provisionViaStripe(null);
     expect(await sql`select * from mail_outbox where kind = 'welcome'`).toHaveLength(0);
+  });
+});
+
+// ---------- signup (profile before Stripe) ----------
+
+describe('/app/signup', () => {
+  const PROFILE = { plan: 'pro', name: 'Jan de Vries', email: 'Jan@Example.com', company: 'Jan BV' };
+  /** A visitor coming from the site: opens the signup page (gets its CSRF token there) and posts the form. */
+  const signup = async (b: ReturnType<typeof browser>, form: Record<string, string>, query = '?plan=pro') => {
+    const page = await b.get(`/app/signup${query}`);
+    expect(page.status).toBe(200);
+    return b.req('POST', '/app/signup', { form: { _csrf: metaCsrf(await page.text()), ...form } });
+  };
+  const checkoutCalls = () => stripeCalls.filter((c) => c.route === 'POST /v1/checkout/sessions');
+
+  it('shows the profile form with the plan from the link preselected', async () => {
+    const res = await browser().get('/app/signup?plan=business');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(res.headers.get('Content-Security-Policy')).toContain("form-action 'self' https://checkout.stripe.com;"); // the post ends at Stripe
+    const html = await res.text();
+    expect(html).toContain('<form method="post" action="/app/signup"');
+    expect(html).toMatch(/<option value="business" selected>/);
+    for (const f of ['name', 'email', 'company']) expect(html).toContain(`name="${f}"`);
+    expect(html).toContain(HOST_COPY.en.su_submit);
+    expect(await (await browser().get('/app/signup?plan=bogus')).text()).toMatch(/<option value="starter" selected>/);
+  });
+
+  it('speaks Dutch with lang=nl from the site and remembers it', async () => {
+    const b = browser();
+    const html = await (await b.get('/app/signup?plan=starter&lang=nl')).text();
+    expect(html).toContain(HOST_COPY.nl.su_title);
+    expect(html).toContain('<html lang="nl"');
+    expect(b.jar.get('wc_lang')).toBe('nl');
+    expect(await (await b.get('/app/signup')).text()).toContain(HOST_COPY.nl.su_submit);
+  });
+
+  it('sends a valid profile to Stripe Checkout with the email prefilled and the profile in metadata', async () => {
+    const res = await signup(browser(), PROFILE);
+    expect(res.status).toBe(303);
+    expect(res.headers.get('Location')).toBe('https://checkout.stripe.com/c/pay/cs_test_signup1');
+    const [c] = checkoutCalls();
+    expect(Object.fromEntries(c!.body)).toMatchObject({
+      'line_items[0][price]': 'price_pro', 'metadata[plan]': 'pro', customer_email: 'jan@example.com',
+      'metadata[contact_name]': 'Jan de Vries', 'metadata[company]': 'Jan BV', 'metadata[lang]': 'en',
+    });
+    expect(await sql`select count(*)::int as n from tenants`).toEqual([{ n: 2 }]); // nothing provisioned before payment
+  });
+
+  it('carries the Dutch choice to Stripe so the welcome mail is Dutch', async () => {
+    const b = browser();
+    expect((await signup(b, PROFILE, '?plan=pro&lang=nl')).status).toBe(303);
+    expect(checkoutCalls()[0]!.body.get('metadata[lang]')).toBe('nl');
+  });
+
+  it('shows field errors and keeps what was typed, without calling Stripe', async () => {
+    const res = await signup(browser(), { plan: 'pro', name: ' ', email: 'not-an-email', company: 'Jan BV' });
+    expect(res.status).toBe(400);
+    const html = await res.text();
+    expect(html).toContain(HOST_COPY.en.su_err_name);
+    expect(html).toContain(HOST_COPY.en.su_err_email);
+    expect(html).not.toContain(HOST_COPY.en.su_err_company);
+    expect(html).toContain('id="su-email" name="email"');
+    expect(html).toContain('value="not-an-email"');
+    expect(html).toContain('value="Jan BV"');
+    expect(html).toContain('aria-invalid="true"');
+    expect(checkoutCalls()).toHaveLength(0);
+  });
+
+  it('refuses control characters and unknown fields', async () => {
+    expect((await signup(browser(), { ...PROFILE, company: 'Jan\u0000BV' })).status).toBe(400);
+    expect((await signup(browser(), { ...PROFILE, coupon: 'FREE' })).status).toBe(400);
+    expect(checkoutCalls()).toHaveLength(0);
+  });
+
+  it('refuses a post without the CSRF token (403)', async () => {
+    const b = browser();
+    await b.get('/app/signup');
+    const res = await b.req('POST', '/app/signup', { form: PROFILE });
+    expect(res.status).toBe(403);
+    const cross = await b.req('POST', '/app/signup', { form: { _csrf: 'x', ...PROFILE }, origin: 'https://evil.example' });
+    expect(cross.status).toBe(403);
+    expect(checkoutCalls()).toHaveLength(0);
+  });
+
+  it('is rate limited per address like the checkout form', async () => {
+    const b = browser();
+    let last: Response | undefined;
+    for (let i = 0; i < 11; i++) last = await signup(b, PROFILE);
+    expect(last!.status).toBe(429);
+    expect(last!.headers.get('Retry-After')).toBeTruthy();
+    expect(checkoutCalls()).toHaveLength(10);
+  });
+
+  it('shows a calm error when Stripe is down and charges nothing', async () => {
+    checkoutDown = true;
+    const res = await signup(browser(), PROFILE);
+    expect(res.status).toBe(500);
+    expect(await res.text()).toContain('Nothing was charged');
   });
 });
 
@@ -1034,6 +1204,40 @@ describe('registrants CSV', () => {
 
 // ---------- chat helper (public/assets/chat.js) ----------
 
+describe('page editor time zone (public/assets/app.js)', () => {
+  // A minimal DOM: only what app.js touches on the page editor. The preview call is captured from fetch.
+  const run = async (tzValue: string, browserTz: string) => {
+    const el = (props: Record<string, unknown> = {}) => ({ dataset: {}, value: '', type: 'text', classList: { add() {}, remove() {} },
+      hasAttribute: () => false, addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], ...props });
+    const tz = el({ value: tzValue, dataset: { page: 'timezone' } });
+    const title = el({ value: 'Demo', dataset: { page: 'title' } });
+    const form = el({ querySelector: (q: string) => (q === '[data-page="timezone"]' ? tz : el()), querySelectorAll: (q: string) => (q === '[data-page]' ? [tz, title] : []) });
+    const editor = el({ dataset: { id: 'w1' }, querySelector: (q: string) => (q === 'form' ? form : el()) });
+    const posted: { url: string; body: Record<string, unknown> }[] = [];
+    const RealDTF = Intl.DateTimeFormat;
+    const ctx: Record<string, unknown> = {
+      document: { querySelector: () => null, querySelectorAll: () => [], getElementById: (id: string) => (id === 'page-editor' ? editor : null), documentElement: { lang: 'en' } },
+      window: {}, setTimeout, clearTimeout, JSON,
+      Intl: { DateTimeFormat: () => ({ resolvedOptions: () => ({ ...new RealDTF().resolvedOptions(), timeZone: browserTz }) }) },
+      fetch: async (url: string, init: { body: string }) => { posted.push({ url, body: JSON.parse(init.body) as Record<string, unknown> }); return new Response('<p>ok</p>'); },
+    };
+    runInNewContext(readFileSync('public/assets/app.js', 'utf8'), ctx);
+    await new Promise((r) => setTimeout(r, 0));
+    return { field: tz.value, preview: posted.find((x) => x.url.endsWith('/preview'))?.body };
+  };
+
+  it('an empty time zone is filled with the browser zone, and the preview uses it', async () => {
+    const r = await run('', 'Europe/Amsterdam');
+    expect(r.field).toBe('Europe/Amsterdam');
+    expect(r.preview?.timezone).toBe('Europe/Amsterdam');
+  });
+  it('a saved time zone is kept', async () => {
+    const r = await run('America/New_York', 'Europe/Amsterdam');
+    expect(r.field).toBe('America/New_York');
+    expect(r.preview?.timezone).toBe('America/New_York');
+  });
+});
+
 describe('chat helper', () => {
   type Chat = {
     MAX: number; escapeHtml: (s: unknown) => string; clean: (s: unknown) => string; senderName: (p: unknown) => string; parse: (p: string | Uint8Array) => unknown;
@@ -1126,12 +1330,12 @@ describe('billing on the account page', () => {
 
   it('shows the portal form for a Stripe tenant and not for a manual one', async () => {
     await stripeTenant();
-    const html = await (await (await loginWithKey(keyA)).get('/app/account')).text();
+    const html = await (await (await loginWithKey(keyA)).get('/app/settings/billing')).text();
     expect(html).toMatch(/<form method="post" action="\/app\/billing\/portal"[^>]*><input type="hidden" name="_csrf" value="[^"]+">/);
     expect(html).toContain(HOST_COPY.en.billing_manage);
     expect(html).toContain(HOST_COPY.en.bs_active);
     expect(html).not.toContain('id="billing-notice"');
-    const manual = await (await (await loginWithKey(keyB)).get('/app/account')).text();
+    const manual = await (await (await loginWithKey(keyB)).get('/app/settings/billing')).text();
     expect(manual).not.toContain('/app/billing/portal');
     expect(manual).toContain(HOST_COPY.en.billing_manual_hint);
   });
@@ -1144,7 +1348,7 @@ describe('billing on the account page', () => {
     expect(res.headers.get('Location')).toBe(PORTAL_URL);
     expect(portalCalls()).toHaveLength(1);
     expect(portalCalls()[0]!.body.get('customer')).toBe('cus_testA');
-    expect(portalCalls()[0]!.body.get('return_url')).toBe(`${BASE}/app/account`);
+    expect(portalCalls()[0]!.body.get('return_url')).toBe(`${BASE}/app/settings/billing`);
   });
 
   it('refuses the portal POST without the CSRF token (403) and calls no Stripe', async () => {
@@ -1168,7 +1372,7 @@ describe('billing on the account page', () => {
     expect(res.status).toBe(409);
     const html = await res.text();
     expect(html).toContain(HOST_COPY.en.portal_manual_title);
-    expect(html).toContain('href="/app/account"');
+    expect(html).toContain('href="/app/settings/billing"');
     expect(portalCalls()).toHaveLength(0);
   });
 
@@ -1189,7 +1393,7 @@ describe('billing on the account page', () => {
     const b = browser();
     const token = await requestLink(b);
     expect((await b.post(`/app/auth/${token}`)).status).toBe(303);
-    const html = await (await b.get('/app/account')).text();
+    const html = await (await b.get('/app/settings/billing')).text();
     expect(html).toContain('id="billing-notice"');
     expect(html).toContain(HOST_COPY.en.billing_notice_paused);
     expect(html).toContain(HOST_COPY.en.bs_past_due);

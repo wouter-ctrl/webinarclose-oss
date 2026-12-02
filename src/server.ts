@@ -3,6 +3,7 @@ import { createApp } from './app.js';
 import { loadConfig } from './config.js';
 import { connect } from './db.js';
 import { resendSender, startOutbox } from './mail.js';
+import { sweepStale } from './agent.js';
 import { startLiveMonitor } from './live.js';
 import { RoomServiceClient } from 'livekit-server-sdk';
 import { startWebhooks } from './webhooks.js';
@@ -21,6 +22,7 @@ serve({ fetch: createApp(sql, cfg).fetch, hostname, port }, () =>
 if (cfg.mail && cfg.publicUrl) startOutbox(sql, { send: resendSender(cfg.mail), from: cfg.mail.from, publicUrl: cfg.publicUrl });
 else console.warn('mail off: set RESEND_API_KEY and WC_PUBLIC_URL to send confirmations and reminders (they queue in mail_outbox meanwhile)');
 startLiveMonitor(sql, new RoomServiceClient(cfg.livekitUrl, cfg.livekitApiKey, cfg.livekitApiSecret));
+void sweepStale(sql, new Date()).catch(() => {}); // agent runs a restart left 'running' (src/agent.ts); age-guarded, so safe with several processes
 startWebhooks(sql); // webhook deliveries (src/webhooks.ts): signed, retried with backoff, resolved once, private addresses refused, connected to the checked address
 const storage = cfg.storage ? storageClient(cfg.storage) : undefined;
 startRetention(sql, { storage }); // events 90 d, payload identities 7 d, deleted tenants 30 d (and their recording files); always on

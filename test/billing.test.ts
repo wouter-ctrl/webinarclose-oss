@@ -103,6 +103,15 @@ describe('checkout', () => {
       success_url: 'https://wc.example/billing/claim?session_id={CHECKOUT_SESSION_ID}',
     });
   });
+  it('adds Stripe Tax, VAT id and address collection only when automaticTax is on', async () => {
+    const s = stripeClient({ ...cfg.stripe!, automaticTax: true }, fakeFetch);
+    await s.createCheckoutSession('starter', 'a@b.io');
+    expect(Object.fromEntries(calls.at(-1)!.body)).toMatchObject({
+      'automatic_tax[enabled]': 'true', 'tax_id_collection[enabled]': 'true', billing_address_collection: 'required',
+    });
+    await stripeClient(cfg.stripe!, fakeFetch).createCheckoutSession('starter');
+    expect(Object.keys(Object.fromEntries(calls.at(-1)!.body))).not.toContain('automatic_tax[enabled]');
+  });
   it('rejects an unknown plan without calling Stripe', async () => {
     expect((await call('POST', '/billing/checkout', undefined, { plan: 'free' })).status).toBe(400);
     expect(calls).toHaveLength(0);
@@ -268,7 +277,7 @@ describe('Stripe webhook provisioning', () => {
     })).status).toBe(201);
     expect(await (await call('GET', '/v1/billing', api_key)).json()).toEqual({
       plan: 'pro', billing_status: 'active', paid_at: clock.toISOString(), refunded_at: null,
-      refundable_until: new Date(clock.getTime() + REFUND_WINDOW_MS).toISOString(), refund: 'eligible',
+      refundable_until: new Date(clock.getTime() + REFUND_WINDOW_MS).toISOString(), refund: 'eligible', agent_plan: 'none', agent_addon_available: false,
     });
   });
 
@@ -565,7 +574,7 @@ describe('billing portal', () => {
     expect(await res.json()).toEqual({ portal_url: 'https://billing.stripe.com/p/session/test_1' });
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url.href).toBe('https://api.stripe.com/v1/billing_portal/sessions');
-    expect(Object.fromEntries(calls[0]!.body)).toEqual({ customer: 'cus_A1', return_url: 'https://wc.example/app/account' });
+    expect(Object.fromEntries(calls[0]!.body)).toEqual({ customer: 'cus_A1', return_url: 'https://wc.example/app/settings/billing' });
   });
   it('manual tenants: 409 not_stripe_tenant, no Stripe call', async () => {
     const { apiKey } = await createTenant(sql, 'Manual', 'test');

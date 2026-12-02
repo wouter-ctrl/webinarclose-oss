@@ -1,5 +1,5 @@
 import type { Context } from 'hono';
-import { html, raw, resolveFields, chatPanel, formatDay, FIELD_TYPES, type Page } from './page.js';
+import { SITE_URL, html, raw, resolveFields, chatPanel, formatDay, FIELD_TYPES, type Page } from './page.js';
 import { fill } from './mail-templates.js';
 import { type HostCopy } from './host-copy.js';
 import { LIVEKIT_SCRIPT, SCRIPT_SOURCES } from './embed.js';
@@ -11,6 +11,9 @@ import { LIVEKIT_SCRIPT, SCRIPT_SOURCES } from './embed.js';
 type H = ReturnType<typeof html>;
 /** Remote MCP endpoint of this install, shown in the copy-paste snippets (WC_PUBLIC_URL, read at startup). */
 export const MCP_URL = `${(process.env.WC_PUBLIC_URL || 'http://127.0.0.1:3150').replace(/\/+$/, '')}/mcp`;
+/** Bump when app.js or app.css changes in a way old cached copies must not outlive (/assets is cached 5 minutes):
+ *  host-app-v2 stopped the page editor sending page.mail, and an old app.js would send mail: null and wipe the texts. */
+const ASSET_V = 'host-app-v3-agent';
 
 export interface ApiWebinar {
   id: string; title: string; slug: string; starts_at: string; duration_min: number; max_viewers: number;
@@ -36,7 +39,7 @@ export function hostCsp(livekitUrl: string) {
  * with no-referrer browsers send `Origin: null` on the page's own form posts and fetches. noReferrer for pages with a
  * secret in their URL (magic link, claim); their forms rely on Sec-Fetch-Site (see sameOrigin in src/session.ts).
  */
-export function sendPage(c: Context, livekitUrl: string, body: string, status: 200 | 400 | 401 | 403 | 404 | 409 | 410 | 429 | 502 | 503 = 200, studio = false, noReferrer = false) {
+export function sendPage(c: Context, livekitUrl: string, body: string, status: 200 | 400 | 401 | 403 | 404 | 409 | 410 | 429 | 500 | 502 | 503 = 200, studio = false, noReferrer = false) {
   c.header('Content-Security-Policy', hostCsp(livekitUrl));
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('Referrer-Policy', noReferrer ? 'no-referrer' : 'same-origin');
@@ -51,6 +54,7 @@ export function sendPage(c: Context, livekitUrl: string, body: string, status: 2
 const jsonBlock = (id: string, data: unknown) =>
   raw(`<script type="application/json" id="${id}">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>`);
 
+/** Logged out, the logo goes to the website: /app would only show the login again. */
 const FONTS = '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
   + '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;700&family=Onest:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap">';
 
@@ -70,20 +74,20 @@ ${extra.refresh ? html`<meta http-equiv="refresh" content="${extra.refresh}">` :
 <title>${title} | Webinarclose</title>
 <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
 ${raw(FONTS)}
-<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/app.css?v=${ASSET_V}">
 ${Object.entries(extra.data ?? {}).map(([k, v]) => jsonBlock(k, v))}
 <script src="/assets/page.js" defer></script>
-<script src="/assets/app.js" defer></script>
+<script src="/assets/app.js?v=${ASSET_V}" defer></script>
 ${(extra.scripts ?? []).map((s) => raw(s))}
 </head>
 <body>
 <a class="skip" href="#main">${t.skip}</a>
 <header class="bar"><div class="wrap bar__in">
-<a class="logo" href="/app"><img src="/brand/webinarclose-lockup-app-dark.svg" alt="Webinarclose" width="200" height="21"></a>
+<a class="logo" href="${n.tenantName ? '/app' : SITE_URL || '/'}"><img src="/brand/webinarclose-lockup-app-dark.svg" alt="Webinarclose" width="200" height="21"></a>
 <nav class="nav" aria-label="Webinarclose">
-${n.tenantName ? html`${navLink('/app', t.nav_webinars, 'webinars')}${navLink('/app/account', t.nav_account, 'account')}` : ''}
-${n.hideLang ? '' : html`<form method="post" action="/app/lang"><input type="hidden" name="_csrf" value="${n.csrf}"><input type="hidden" name="back" value="${n.back}"><input type="hidden" name="lang" value="${n.lang === 'nl' ? 'en' : 'nl'}"><button class="link" type="submit" lang="${n.lang === 'nl' ? 'en' : 'nl'}">${t.other_lang}</button></form>`}
+${n.tenantName ? html`${navLink('/app', t.nav_webinars, 'webinars')}${navLink('/app/settings', t.nav_account, 'account')}` : ''}
 ${n.tenantName ? html`<form method="post" action="/app/logout"><input type="hidden" name="_csrf" value="${n.csrf}"><button class="link" type="submit">${t.logout}</button></form>` : ''}
+${n.hideLang ? '' : html`<form method="post" action="/app/lang"><input type="hidden" name="_csrf" value="${n.csrf}"><input type="hidden" name="back" value="${n.back}"><input type="hidden" name="lang" value="${n.lang === 'nl' ? 'en' : 'nl'}"><button class="link" type="submit" lang="${n.lang === 'nl' ? 'en' : 'nl'}">${t.other_lang}</button></form>`}
 </nav>
 </div></header>
 <main id="main" class="wrap${extra.wide ? ' wide' : ''}">
@@ -106,16 +110,16 @@ const MONTHS: Record<string, string[]> = {
   nl: ['jan', 'feb', 'mrt', 'apr', 'mei', 'jun', 'jul', 'aug', 'sep', 'okt', 'nov', 'dec'],
 };
 /** Compact UTC date for tables ("28 Nov 17:33", the year only when it is not this year); the full date in title. */
-const whenShort = (iso: string, lang: string) => {
+const shortLabel = (iso: string, lang: string) => {
   const d = new Date(iso);
   const pad = (x: number) => String(x).padStart(2, '0');
   const year = d.getUTCFullYear() === new Date().getUTCFullYear() ? '' : ` ${d.getUTCFullYear()}`;
-  const label = `${d.getUTCDate()} ${(MONTHS[lang] ?? MONTHS.en!)[d.getUTCMonth()]}${year} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
-  return html`<time datetime="${iso}" title="${d.toUTCString()}">${label}</time>`;
+  return `${d.getUTCDate()} ${(MONTHS[lang] ?? MONTHS.en!)[d.getUTCMonth()]}${year} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 };
+export const whenShort = (iso: string, lang: string) => html`<time datetime="${iso}" title="${new Date(iso).toUTCString()}">${shortLabel(iso, lang)}</time>`;
 const statusLabel = (t: HostCopy, s: ApiWebinar['status']) => html`<span class="status status--${s}">${t[`status_${s}`]}</span>`;
 const formError = html`<p class="form-msg" role="status" aria-live="polite"></p>`;
-const csrfInput = (n: Nav) => html`<input type="hidden" name="_csrf" value="${n.csrf}">`;
+export const csrfInput = (n: Nav) => html`<input type="hidden" name="_csrf" value="${n.csrf}">`;
 
 // ---------- simple pages ----------
 
@@ -140,8 +144,8 @@ ${s.error ? html`<p class="field-err" id="login-email-err">${s.error}</p>` : ''}
 <button class="btn btn--call" type="submit">${t.login_send}</button>
 </form>
 </section>
-<section class="card narrow">
-<h2>${t.login_key_title}</h2>
+<details class="card narrow login-key"${s.keyError ? raw(' open') : ''}>
+<summary>${t.login_key_title}</summary>
 <p class="muted">${t.login_key_intro}</p>
 <form method="post" action="/app/login/key" novalidate>
 ${csrfInput(n)}
@@ -150,8 +154,43 @@ ${csrfInput(n)}
 ${s.keyError ? html`<p class="field-err" id="login-key-err">${s.keyError}</p>` : ''}
 <button class="btn" type="submit">${t.login_key_submit}</button>
 </form>
-</section>`;
+</details>`;
   return layout(n, t.login_title, main);
+}
+
+/** GET/POST /app/signup: the profile before Stripe Checkout. plans: the plans this server can sell (a Stripe price is set). */
+export interface SignupState { plan: string; agent?: boolean; name?: string; email?: string; company?: string; errors?: Partial<Record<'name' | 'email' | 'company' | 'plan', string>>; notice?: string }
+export function signupPage(n: Nav, plans: { id: string; cents: number }[], s: SignupState) {
+  const t = n.t, e = s.errors ?? {};
+  const eur = new Intl.NumberFormat(n.lang, { style: 'currency', currency: 'EUR', maximumFractionDigits: 0 });
+  const label = (id: string) => id.charAt(0).toUpperCase() + id.slice(1);
+  const invalid = (k: keyof NonNullable<SignupState['errors']>) => (e[k] ? raw(` aria-invalid="true" aria-describedby="su-${k}-err"`) : '');
+  const errP = (k: keyof NonNullable<SignupState['errors']>) => (e[k] ? html`<p class="field-err" id="su-${k}-err">${e[k]}</p>` : '');
+  const main = html`<section class="card narrow">
+<h1>${t.su_title}</h1>
+${s.notice ? html`<p class="alert" role="alert">${s.notice}</p>` : ''}
+<p class="muted">${t.su_intro}</p>
+<form method="post" action="/app/signup" novalidate>
+${csrfInput(n)}
+${s.agent ? html`<input type="hidden" name="agent" value="1">` : ''}
+<label for="su-plan">${t.su_plan}</label>
+<select id="su-plan" name="plan"${invalid('plan')}>${plans.map((p) => html`<option value="${p.id}"${p.id === s.plan ? raw(' selected') : ''}>${fill(t.su_plan_option, { plan: label(p.id), price: eur.format(p.cents / 100) })}</option>`)}</select>
+${errP('plan')}
+<label for="su-name">${t.su_name}</label>
+<input type="text" id="su-name" name="name" autocomplete="name" required maxlength="100" value="${s.name ?? ''}"${invalid('name')}>
+${errP('name')}
+<label for="su-email">${t.email}</label>
+<input type="email" id="su-email" name="email" autocomplete="email" inputmode="email" required maxlength="320" value="${s.email ?? ''}"${invalid('email')}>
+${errP('email')}
+<label for="su-company">${t.su_company}</label>
+<input type="text" id="su-company" name="company" autocomplete="organization" required maxlength="100" value="${s.company ?? ''}"${invalid('company')}>
+${errP('company')}
+<button class="btn btn--call btn--block" type="submit">${t.su_submit}</button>
+<p class="hint">${t.su_hint}</p>
+</form>
+<p class="login-join">${t.su_have_account} <a href="/app/login">${t.login_cta}</a></p>
+</section>`;
+  return layout(n, t.su_title, main);
 }
 
 export function authConfirmPage(n: Nav, token: string, account: string) {
@@ -166,24 +205,87 @@ export function authConfirmPage(n: Nav, token: string, account: string) {
 
 // ---------- dashboard ----------
 
-export function dashboardPage(n: Nav, webinars: ApiWebinar[], maxViewers: number) {
-  const t = n.t;
-  const groups = [
-    { key: 'live', label: t.group_live, list: webinars.filter((w) => w.status === 'live') },
-    { key: 'upcoming', label: t.group_upcoming, list: webinars.filter((w) => w.status === 'scheduled').sort((a, b) => a.starts_at.localeCompare(b.starts_at)) },
-    { key: 'ended', label: t.group_ended, list: webinars.filter((w) => w.status === 'ended') },
-  ].filter((g) => g.list.length);
-  const item = (w: ApiWebinar) => html`<li><a class="row" href="/app/webinars/${w.id}">
-<span class="row__main"><strong>${w.title}</strong><span class="muted">${when(w.starts_at, n.lang)}</span></span>
-${statusLabel(t, w.status)}</a></li>`;
+/** Per webinar on the list: registrations, joined at least once, a ready recording (src/host.ts listStats). */
+export interface WebinarStats { regs: number; attended: number; recording: boolean }
+export type ListTab = 'upcoming' | 'past';
+/**
+ * Webinars: live ones pinned on top, then Upcoming or Past (there is no draft state in the data model: a webinar is
+ * scheduled, live or ended), a title search, counts per row and a Duplicate link.
+ */
+/** First visit after signup: a welcome with the next step, and the API key from checkout (shown once, folded away). */
+export interface Welcome { name: string | null; apiKey?: string }
+export function dashboardPage(n: Nav, webinars: ApiWebinar[], maxViewers: number, o: { tab?: ListTab; q?: string; stats?: Record<string, WebinarStats>; agent?: H; welcome?: Welcome } = {}) {
+  const t = n.t, tab = o.tab ?? 'upcoming', q = (o.q ?? '').trim(), stats = o.stats ?? {};
+  const hit = (w: ApiWebinar) => !q || w.title.toLowerCase().includes(q.toLowerCase());
+  const live = webinars.filter((w) => w.status === 'live' && hit(w));
+  const upcoming = webinars.filter((w) => w.status === 'scheduled' && hit(w)).sort((a, b) => a.starts_at.localeCompare(b.starts_at));
+  const past = webinars.filter((w) => w.status === 'ended' && hit(w)).sort((a, b) => b.starts_at.localeCompare(a.starts_at));
+  const list = tab === 'past' ? past : upcoming;
+  const nf = new Intl.NumberFormat(n.lang);
+  const facts = (w: ApiWebinar) => {
+    const st = stats[w.id];
+    if (!st) return '';
+    const regs = html`<span>${fill(t.wl_regs, { n: nf.format(st.regs) })}</span>`;
+    if (w.status !== 'ended') return html`<span class="row__facts">${regs}</span>`;
+    const pct = st.regs ? Math.round((st.attended / st.regs) * 100) : 0;
+    return html`<span class="row__facts">${regs}<span>${fill(t.wl_att, { n: String(pct) })}</span><span>${st.recording ? t.wl_rec_yes : t.wl_rec_no}</span></span>`;
+  };
+  const item = (w: ApiWebinar) => html`<li class="row-wrap"><a class="row" href="/app/webinars/${w.id}">
+<span class="row__main"><strong>${w.title}</strong><span class="muted">${when(w.starts_at, n.lang)}</span>${facts(w)}</span>
+${statusLabel(t, w.status)}</a><a class="row__act" href="/app/webinars/${w.id}/duplicate" aria-label="${t.wl_duplicate}: ${w.title}">${t.wl_duplicate}</a></li>`;
+  const href = (k: ListTab) => `/app?${new URLSearchParams({ tab: k, ...(q ? { q } : {}) })}`;
+  const tabLink = (k: ListTab, label: string, count: number) =>
+    html`<a href="${href(k)}"${k === tab ? raw(' aria-current="page"') : ''}>${label} <span class="count">${nf.format(count)}</span></a>`;
+  const wel = o.welcome;
+  const welcome = wel && (wel.apiKey || !webinars.length) ? html`<section class="card welcome" aria-labelledby="welcome-h">
+<h2 id="welcome-h">${wel.name ? fill(t.welcome_title_name, { name: wel.name }) : t.welcome_title}</h2>
+<p>${t.welcome_body}</p>
+${webinars.length ? '' : html`<a class="btn btn--call" href="#new">${t.welcome_cta}</a>`}
+${wel.apiKey ? html`<details class="welcome-key">
+<summary>${t.welcome_key_title}</summary>
+<p class="muted">${t.welcome_key_intro}</p>
+${copyBox('welcome-key', wel.apiKey, t, t.api_key, true)}
+<p class="muted">${t.claim_mcp_hint}</p>
+${copyBox('welcome-mcp', mcpSnippet(wel.apiKey), t, 'JSON', true)}
+${copyBox('welcome-cli', mcpCli(wel.apiKey), t, t.claim_cli)}
+</details>` : ''}
+</section>` : '';
   const main = html`<h1>${t.webinars_title}</h1>
-${groups.length ? groups.map((g) => html`<section class="group" data-group="${g.key}"><h2>${g.label}</h2><ul class="rows">${g.list.map(item)}</ul></section>`)
-    : html`<p class="muted">${t.empty}</p>`}
+${welcome}
+${live.length ? html`<section class="group" data-group="live"><h2>${t.group_live}</h2><ul class="rows">${live.map(item)}</ul></section>` : ''}
+<form method="get" action="/app" class="search" role="search">
+<input type="hidden" name="tab" value="${tab}">
+<label for="wl-q" class="vh">${t.wl_search}</label>
+<input type="search" id="wl-q" name="q" value="${q}" maxlength="200" placeholder="${t.wl_search}">
+<button class="btn btn--quiet" type="submit">${t.wl_search_btn}</button>${q ? html`<a class="btn btn--quiet" href="/app?tab=${tab}">${t.wl_clear}</a>` : ''}
+</form>
+<nav class="tabs" aria-label="${t.wl_tabs}">${tabLink('upcoming', t.wl_upcoming, upcoming.length)}${tabLink('past', t.wl_past, past.length)}</nav>
+<section class="group" data-group="${tab}">
+${list.length ? html`<ul class="rows">${list.map(item)}</ul>` : html`<p class="muted">${q ? t.wl_none : webinars.length ? (tab === 'past' ? t.wl_none_past : t.wl_none_upcoming) : t.empty}</p>`}
+</section>
+${o.agent ?? ''}
 <section class="card" id="new">
 <h2>${t.new_webinar}</h2>
 ${webinarForm(n, undefined, maxViewers)}
 </section>`;
   return layout({ ...n, active: 'webinars' }, t.webinars_title, main);
+}
+
+/** Duplicate: a new start (and title) for a copy via POST /v1/webinars/:id/duplicate; then to the new webinar. */
+export function duplicatePage(n: Nav, w: ApiWebinar) {
+  const t = n.t;
+  const main = html`<p class="crumb"><a href="/app">${t.nav_webinars}</a> / <a href="/app/webinars/${w.id}">${w.title}</a></p>
+<h1>${t.wl_dup_title}</h1>
+<section class="card narrow"><p class="muted">${t.wl_dup_intro}</p>
+<form class="api-form" data-api="POST /app/api/v1/webinars/${w.id}/duplicate" data-then="/app/webinars/{id}" novalidate>
+<label for="dup-title">${t.f_title}</label>
+<input type="text" id="dup-title" name="title" required maxlength="200" value="${`${w.title} (${t.wl_copy})`.slice(0, 200)}">
+<label for="dup-start">${t.wl_dup_start}</label>
+<input type="datetime-local" id="dup-start" name="starts_at" data-type="datetime" required value="">
+<button class="btn btn--call" type="submit" data-busy="${t.saving}">${t.wl_dup_create}</button>
+${formError}
+</form></section>`;
+  return layout({ ...n, active: 'webinars' }, t.wl_dup_title, main);
 }
 
 function webinarForm(n: Nav, w: ApiWebinar | undefined, maxViewers: number) {
@@ -214,11 +316,11 @@ ${formError}
 
 // ---------- webinar pages ----------
 
-type Tab = 'overview' | 'page' | 'registrants' | 'results' | 'studio';
+type Tab = 'overview' | 'page' | 'emails' | 'registrants' | 'results' | 'studio';
 function webinarHead(n: Nav, w: ApiWebinar, tab: Tab, studio = false) {
   const t = n.t;
   const tabs: [Tab, string, string][] = [
-    ['overview', t.tab_overview, ''], ['page', t.tab_page, '/page'], ['registrants', t.tab_registrants, '/registrants'],
+    ['overview', t.tab_overview, ''], ['page', t.tab_page, '/page'], ['emails', t.tab_emails, '/emails'], ['registrants', t.tab_registrants, '/registrants'],
     ['results', t.tab_results, '/results'], ['studio', t.tab_studio, '/studio'],
   ];
   return html`<p class="crumb"><a href="/app">${t.nav_webinars}</a></p>
@@ -267,11 +369,29 @@ function recordingBlock(n: Nav, w: ApiWebinar, rec: RecordingInfo, primary: bool
 }
 
 export interface ShareInfo { pageUrl: string; icsUrl: string; embedSnippet: string }
-export function webinarPage(n: Nav, w: ApiWebinar, share: ShareInfo, maxViewers: number, rec: RecordingInfo = { state: 'none' }) {
+/** Overview checklist facts, computed from the tenant's own rows (src/host.ts). */
+export interface Setup { pageDone: boolean; testSent: boolean; registrations: number }
+function setupCard(n: Nav, w: ApiWebinar, s: Setup) {
+  const t = n.t, base = `/app/webinars/${w.id}`;
+  const items: [boolean | null, string, string][] = [
+    [s.pageDone, t.ck_page, `${base}/page`],
+    [!w.emails_enabled || s.testSent, w.emails_enabled ? t.ck_emails : t.ck_emails_off, `${base}/emails`],
+    [s.registrations > 0, t.ck_share, '#share'],
+    [null, t.ck_studio, `${base}/studio`], // not tracked: a link, never ticked
+  ];
+  const done = items.filter(([d]) => d).length;
+  return html`<section class="card setup" aria-labelledby="setup-h"><h2 id="setup-h">${t.cl_setup}</h2>
+<p class="muted">${fill(t.cl_setup_done, { n: String(done), total: String(items.length) })}</p>
+<ol class="steps">${items.map(([d, label, href]) => html`<li class="step${d ? ' step--done' : ''}"><span class="step__mark" aria-hidden="true"></span>
+<a href="${href}">${label}</a>${d ? html` <span class="muted small">${t.ck_done}</span>` : d === false ? html` <span class="vh">(${t.ck_todo})</span>` : ''}</li>`)}</ol>
+</section>`;
+}
+
+export function webinarPage(n: Nav, w: ApiWebinar, share: ShareInfo, maxViewers: number, rec: RecordingInfo = { state: 'none' }, setup?: Setup, agent?: H) {
   const t = n.t;
   const ended = w.status === 'ended';
   const details = html`<section class="card grid2__main"><h2>${t.details}</h2>${webinarForm(n, w, maxViewers)}</section>`;
-  const shareCard = html`<section class="card"><h2>${t.share_title}</h2>
+  const shareCard = html`<section class="card" id="share"><h2>${t.share_title}</h2>
 ${copyBox('share-url', share.pageUrl, t, t.share_link)}
 <p><a href="${share.pageUrl}" target="_blank" rel="noopener">${t.open_page}</a></p>
 ${copyBox('share-embed', share.embedSnippet, t, t.share_embed, true)}
@@ -287,13 +407,15 @@ ${copyBox('share-embed', share.embedSnippet, t, t.share_embed, true)}
 <div class="grid2 grid2--lead">
 <div class="grid2__lead">${recordingBlock(n, w, rec, true)}</div>
 ${details}
-<div class="grid2__side">${shareCard}</div>
+<div class="grid2__side">${agent ?? ''}${shareCard}</div>
 </div>`
     : html`${webinarHead(n, w, 'overview')}
 <div class="grid2">
 ${details}
 <div>
 <a class="btn btn--call btn--block" href="/app/webinars/${w.id}/studio">${t.go_studio}</a>
+${setup ? setupCard(n, w, setup) : ''}
+${agent ?? ''}
 ${shareCard}
 ${recordingBlock(n, w, rec, false)}
 </div>
@@ -322,7 +444,6 @@ export function pageEditorPage(n: Nav, w: ApiWebinar) {
 <label class="check"><input type="checkbox" data-k="required"${f?.required ? raw(' checked') : ''}> <span>${t.fld_required}</span></label>
 <label>${t.fld_options}<textarea data-k="options" data-lines rows="3">${(f?.options ?? []).join('\n')}</textarea></label>${remove}</fieldset>`;
   const ctaRow = (x?: NonNullable<Page['ctas']>[number]) => html`<fieldset class="item">${sub('key', t.cta_key, x?.key)}${sub('label', t.cta_label, x?.label)}${sub('url', t.cta_url, x?.url, 'url')}${remove}</fieldset>`;
-  const kinds = ['confirmation', 'reminder_24h', 'reminder_1h', 'live'] as const;
 
   const main = html`${webinarHead(n, w, 'page')}
 <div class="editor" id="page-editor" data-id="${w.id}" data-saving="${t.saving}" data-saved="${t.saved}" data-error="${t.error_generic}">
@@ -360,12 +481,7 @@ ${area('thank_you_text', t.p_thank_you_text, p.thank_you_text, false, t.merge_hi
 ${input('redirect_url', t.p_redirect, p.redirect_url, 'url')}
 <label class="check"><input type="checkbox" id="pe-share" data-page="share"${p.share ? raw(' checked') : ''}> <span>${t.p_share}</span></label>
 </details>
-<details><summary>${t.g_mail}</summary>
-<p class="hint">${t.merge_hint}</p>
-${kinds.map((k) => html`<fieldset class="item" data-mail="${k}"><legend>${t[`mail_${k}`]}</legend>
-<label>${t.mail_subject}<input type="text" data-k="subject" value="${p.mail?.[k]?.subject ?? ''}"></label>
-<label>${t.mail_intro}<textarea data-k="intro" rows="3">${p.mail?.[k]?.intro ?? ''}</textarea></label></fieldset>`)}
-</details>
+<p class="hint"><a href="/app/webinars/${w.id}/emails">${t.pe_mail_moved}</a></p>
 <div class="sticky-save"><button class="btn btn--call" type="submit">${t.save}</button><a class="btn btn--quiet sticky-save__jump" href="#preview">${t.preview}</a>${formError}</div>
 </form>
 <section class="editor__preview" id="preview" aria-label="${t.preview}">
@@ -378,25 +494,41 @@ ${kinds.map((k) => html`<fieldset class="item" data-mail="${k}"><legend>${t[`mai
 }
 
 export interface Registrant {
-  id: string; name: string; email: string; created_at: string; answers: Record<string, unknown>; utm: Record<string, string>; seconds_watched: number;
+  id: string; name: string; email: string; created_at: string; answers: Record<string, unknown>; utm: Record<string, string>; seconds_watched: number; attended: boolean;
 }
-export function registrantsPage(n: Nav, w: ApiWebinar, rows: Registrant[]) {
+export const REG_FILTERS = ['attended', 'noshow', 'pending'] as const;
+export type RegFilter = (typeof REG_FILTERS)[number];
+/** attended: joined the live room at least once; no-show: the webinar ended without them; pending: not over yet. */
+export const regStatus = (w: ApiWebinar, r: Registrant): RegFilter => (r.attended ? 'attended' : w.status === 'ended' ? 'noshow' : 'pending');
+const regLabel = (t: HostCopy, f: RegFilter) => (f === 'attended' ? t.f_attended : f === 'noshow' ? t.f_noshow : t.f_pending);
+
+export function registrantsPage(n: Nav, w: ApiWebinar, all: Registrant[], filter?: RegFilter) {
   const t = n.t;
   const fieldsDef = resolveFields(w.page);
+  const base = `/app/webinars/${w.id}/registrants`;
+  const count = (f: RegFilter) => all.filter((r) => regStatus(w, r) === f).length;
+  const rows = filter ? all.filter((r) => regStatus(w, r) === filter) : all;
+  const bar = html`<nav class="tierbar" aria-label="${t.reg_filter}">
+<a href="${base}"${!filter ? raw(' aria-current="true"') : ''}>${t.f_all} <span class="count">${all.length}</span></a>
+${REG_FILTERS.filter((f) => count(f) || f === filter).map((f) => html`<a href="${base}?show=${f}" class="tier-link tier-link--${f}"${filter === f ? raw(' aria-current="true"') : ''}>${regLabel(t, f)} <span class="count">${count(f)}</span></a>`)}
+</nav>`;
+  const ended = w.status === 'ended';
   const main = html`${webinarHead(n, w, 'registrants')}
+${all.length && (ended || filter) ? bar : ''}
 <div class="toolbar">
 <label class="vh" for="reg-search">${t.search}</label>
 <input type="search" id="reg-search" placeholder="${t.search}" data-filter="#reg-table tbody tr" data-empty="#reg-nomatch">
 <a class="btn btn--quiet" href="/app/webinars/${w.id}/registrants.csv">${t.export_csv}</a>
 </div>
-${rows.length ? html`<div class="table-wrap"><table id="reg-table">
-<thead><tr><th scope="col">${t.col_name}</th><th scope="col">${t.col_email}</th>${fieldsDef.map((f) => html`<th scope="col">${f.label}</th>`)}<th scope="col">${t.col_source}</th><th scope="col">${t.col_registered}</th><th scope="col">${t.col_watched}</th></tr></thead>
+${rows.length ? html`<div class="table-wrap table-wrap--stack"><table id="reg-table" class="stack">
+<thead><tr><th scope="col">${t.col_name}</th><th scope="col">${t.col_email}</th>${fieldsDef.map((f) => html`<th scope="col">${f.label}</th>`)}<th scope="col">${t.col_source}</th><th scope="col">${t.col_registered}</th>${ended ? html`<th scope="col">${t.col_status}</th>` : ''}<th scope="col">${t.col_watched}</th></tr></thead>
 <tbody>${rows.map((r) => {
     const answers = fieldsDef.map((f) => String(r.answers[f.key] ?? ''));
     const search = [r.name, r.email, ...answers, r.utm.source ?? ''].join(' ').toLowerCase();
-    return html`<tr data-search="${search}"><td>${r.name}</td><td><a href="mailto:${r.email}">${r.email}</a></td>${answers.map((a) => html`<td>${a}</td>`)}<td>${r.utm.source ?? ''}</td><td>${when(r.created_at, n.lang)}</td><td>${r.seconds_watched ? fill(t.minutes, { n: String(Math.round(r.seconds_watched / 60)) }) : ''}</td></tr>`;
+    const st = regStatus(w, r);
+    return html`<tr data-search="${search}"><td data-label="${t.col_name}"><a href="${base}/${r.id}">${r.name}</a></td><td data-label="${t.col_email}"><a href="mailto:${r.email}">${r.email}</a></td>${answers.map((a, i) => html`<td data-label="${fieldsDef[i]!.label}">${a}</td>`)}<td data-label="${t.col_source}">${r.utm.source ?? ''}</td><td data-label="${t.col_registered}">${when(r.created_at, n.lang)}</td>${ended ? html`<td data-label="${t.col_status}"><span class="rst rst--${st}">${regLabel(t, st)}</span></td>` : ''}<td data-label="${t.col_watched}">${r.seconds_watched ? fill(t.minutes, { n: String(Math.round(r.seconds_watched / 60)) }) : ''}</td></tr>`;
   })}</tbody></table></div>
-<p class="muted" id="reg-nomatch" hidden>${t.no_match}</p>` : html`<p class="muted">${t.none_yet}</p>`}`;
+<p class="muted" id="reg-nomatch" hidden>${t.no_match}</p>` : html`<p class="muted">${all.length ? t.no_match : t.none_yet}</p>`}`;
   return layout({ ...n, active: 'webinars' }, t.reg_title, main, { wide: true });
 }
 
@@ -506,7 +638,7 @@ ${funnel.by_utm_source.length ? html`<h3>${t.by_source}</h3><div class="table-wr
 </section>
 <div>
 <section class="card"><h2>${t.attendance}</h2>
-<dl class="stats"><div><dt>${t.step_registered}</dt><dd>${report.registered}</dd></div><div><dt>${t.attended}</dt><dd>${report.attended}</dd></div>
+<dl class="stats"><div><dt>${t.step_registered}</dt><dd>${report.registered}</dd></div><div><dt>${t.step_joined}</dt><dd>${report.attended}</dd></div>
 <div><dt>${t.show_up}</dt><dd>${report.registered ? `${Math.round((report.attended / report.registered) * 100)}%` : '-'}</dd></div></dl>
 ${report.attended ? html`<h3>${t.longest}</h3><ol class="rows rows--plain">${report.attendees.filter((a) => a.seconds_watched > 0).slice(0, 20).map((a) =>
     html`<li class="row"><span class="row__main"><strong>${a.name}</strong><a class="muted" href="mailto:${a.email}">${a.email}</a></span><span>${fill(t.minutes, { n: String(Math.round(a.seconds_watched / 60)) })}</span></li>`)}</ol>` : ''}
@@ -593,14 +725,14 @@ export interface WebhookView {
 }
 export interface ConnectionView { client_id: string; name: string; client_uri: string | null; scope: Scope; connected_at: string; last_used_at: string | null }
 export interface AuditView {
-  id: string; created_at: string; actor: 'key' | 'session' | 'oauth'; key_id: string | null; tool: string | null; method: string; path: string; status: number; dry_run: boolean;
+  id: string; created_at: string; actor: 'key' | 'session' | 'oauth' | 'agent'; key_id: string | null; tool: string | null; method: string; path: string; status: number; dry_run: boolean;
 }
 export interface AccountInfo {
   name: string; email: string | null; plan: string | null; billing_status: string; refundable_until: string | null;
   /** Billing gate closed (src/plans.ts billingOk): past_due beyond the grace, unpaid. */
   paused: boolean;
   keys: ApiKeyView[]; publishable_key: string; allowed_origins: string[];
-  webhooks?: WebhookView[]; connections?: ConnectionView[]; audit?: AuditView[]; auditFilter?: { key?: string; tool?: string; all?: boolean };
+  agent?: H; webhooks?: WebhookView[]; connections?: ConnectionView[]; audit?: AuditView[]; auditFilter?: { key?: string; tool?: string; all?: boolean };
 }
 export const mcpSnippet = (key: string) => JSON.stringify({
   mcpServers: { webinarclose: { type: 'http', url: MCP_URL, headers: { Authorization: `Bearer ${key}` } } },
@@ -609,36 +741,16 @@ export const mcpCli = (key: string) => `claude mcp add --transport http webinarc
 
 export function accountPage(n: Nav, a: AccountInfo) {
   const t = n.t;
-  const bs = a.billing_status;
-  const status = (t as Record<string, string>)[`bs_${bs}`] ?? bs;
-  const stripe = bs !== 'manual';
-  const notice = a.paused ? t.billing_notice_paused : bs === 'past_due' ? t.billing_notice_past_due : bs === 'trialing' ? t.billing_notice_trialing : undefined;
-  const jump: [string, string][] = [['billing', t.billing_title], ['keys', t.keys_title], ['apps', t.apps_title], ['webhooks', t.hooks_title], ['audit', t.audit_title], ['sessions', t.logout_all_title]];
-  const main = html`<h1>${t.acc_title}</h1>
+  const jump: [string, string][] = [['agent', t.ai_title], ['mcp', t.mcp_title], ['keys', t.keys_title], ['apps', t.apps_title], ['webhooks', t.hooks_title], ['embed', t.embed_title], ['audit', t.audit_title]];
+  const main = html`${settingsHead(n, 'agents')}
+${billingNotice(n, a)}
 <nav class="jump" aria-label="${t.acc_jump}"><ul>${jump.map(([id, label]) => html`<li><a href="#${id}">${label}</a></li>`)}</ul></nav>
-<div class="grid2">
-<section class="card"><dl class="facts">
-<div><dt>${t.account_name}</dt><dd>${a.name}</dd></div>
-<div><dt>${t.account_email}</dt><dd>${a.email ?? '-'}</dd></div>
-</dl>
-<h2 id="billing">${t.billing_title}</h2>
-${notice ? html`<p class="alert${a.paused ? ' alert--urgent' : ''}" id="billing-notice">${notice}</p>` : ''}
-<dl class="facts">
-<div><dt>${t.plan}</dt><dd>${a.plan ? a.plan[0]!.toUpperCase() + a.plan.slice(1) : t.plan_none}</dd></div>
-<div><dt>${t.billing_status}</dt><dd>${status}</dd></div>
-${a.refundable_until ? html`<div><dt>${t.refund_until}</dt><dd>${when(a.refundable_until, n.lang)}</dd></div>` : ''}
-</dl>
-${stripe ? html`<form method="post" action="/app/billing/portal" class="billing-form">${csrfInput(n)}<button class="btn${notice && bs !== 'trialing' ? ' btn--call' : ''}" type="submit">${t.billing_manage}</button><p class="hint">${t.billing_manage_hint}</p></form>`
-    : html`<p class="hint">${t.billing_manual_hint}</p>`}
+${a.agent ?? ''}
+<section class="card" id="mcp"><h2>${t.mcp_title}</h2><p class="muted">${t.mcp_hint}</p>
+<p><a class="btn btn--call" href="/app/account/connect">${t.ag_open}</a></p>
+${copyBox('mcp-json', mcpSnippet('wc_live_...'), t, 'JSON', true)}
+${copyBox('mcp-cli', mcpCli('wc_live_...'), t, 'Claude Code')}
 </section>
-<section class="card"><h2>${t.embed_title}</h2>
-${copyBox('pub-key', a.publishable_key, t, t.publishable_key)}
-<form class="api-form" data-api="PUT /app/api/v1/embed" data-done="saved" novalidate>
-<label for="origins">${t.allowed_origins}</label>
-<textarea id="origins" name="allowed_origins" data-type="lines" rows="3" class="mono">${a.allowed_origins.join('\n')}</textarea>
-<button class="btn" type="submit" data-busy="${t.saving}" data-saved="${t.saved}">${t.save}</button>${formError}
-</form></section>
-</div>
 <section class="card" id="keys"><h2>${t.keys_title}</h2>
 <p class="muted">${t.keys_intro}</p>
 <div class="table-wrap table-wrap--stack"><table class="stack keys"><thead><tr><th scope="col">${t.api_key}</th><th scope="col">${t.key_scope}</th><th scope="col">${t.key_created}</th><th scope="col">${t.key_last_used}</th><th scope="col"><span class="vh">${t.key_revoke}</span></th></tr></thead>
@@ -656,17 +768,177 @@ ${copyBox('pub-key', a.publishable_key, t, t.publishable_key)}
 </form>
 <div id="new-key" class="newkey" hidden><h3>${t.key_new_title}</h3><p class="alert">${t.key_new_hint}</p>${copyBox('new-key-value', '', t, t.api_key)}</div>
 </section>
-<section class="card"><h2>${t.mcp_title}</h2><p class="muted">${t.mcp_hint}</p>
-${copyBox('mcp-json', mcpSnippet('wc_live_...'), t, 'JSON', true)}
-${copyBox('mcp-cli', mcpCli('wc_live_...'), t, 'Claude Code')}
-</section>
 ${appsSection(n, a.connections ?? [])}
 ${hooksSection(n, a.webhooks ?? [])}
+<section class="card" id="embed"><h2>${t.embed_title}</h2>
+${copyBox('pub-key', a.publishable_key, t, t.publishable_key)}
+<form class="api-form" data-api="PUT /app/api/v1/embed" data-done="saved" novalidate>
+<label for="origins">${t.allowed_origins}</label>
+<textarea id="origins" name="allowed_origins" data-type="lines" rows="3" class="mono">${a.allowed_origins.join('\n')}</textarea>
+<button class="btn" type="submit" data-busy="${t.saving}" data-saved="${t.saved}">${t.save}</button>${formError}
+</form></section>
 ${auditSection(n, a)}
-<section class="card" id="sessions"><h2>${t.logout_all_title}</h2><p class="muted">${t.logout_all_hint}</p>
-<form method="post" action="/app/logout-all">${csrfInput(n)}<button class="btn btn--danger" type="submit">${t.logout_all}</button></form>
+`;
+  return layout({ ...n, active: 'account' }, t.set_agents, main, { wide: true });
+}
+
+// ---------- settings (round 2): General, Email, Agents & API (accountPage), Billing, Privacy ----------
+
+export type SettingsTab = 'general' | 'email' | 'agents' | 'billing' | 'privacy';
+const SETTINGS_TABS: [SettingsTab, string][] = [['general', '/app/settings'], ['email', '/app/settings/email'], ['agents', '/app/account'], ['billing', '/app/settings/billing'], ['privacy', '/app/settings/privacy']];
+export function settingsHead(n: Nav, tab: SettingsTab) {
+  const t = n.t;
+  return html`<h1 class="settings-h">${t.set_title}</h1>
+<nav class="tabs" aria-label="${t.set_nav}">${SETTINGS_TABS.map(([k, href]) => html`<a href="${href}"${k === tab ? raw(' aria-current="page"') : ''}>${t[`set_${k}`]}</a>`)}</nav>`;
+}
+/** Payment trouble shows on every settings page, not only under Billing. */
+function billingNotice(n: Nav, a: { billing_status: string; paused: boolean }) {
+  const t = n.t, bs = a.billing_status;
+  const notice = a.paused ? t.billing_notice_paused : bs === 'past_due' ? t.billing_notice_past_due : bs === 'trialing' ? t.billing_notice_trialing : undefined;
+  return notice ? html`<p class="alert${a.paused ? ' alert--urgent' : ''}" id="billing-notice">${notice}</p>` : '';
+}
+/** A server-side form result: saved, or the field errors from /v1 next to the form. */
+export type FormResult = { saved?: boolean; errors?: string[] };
+export const formResult = (n: Nav, r?: FormResult) => (r?.errors?.length
+  ? html`<ul class="errors" role="alert">${r.errors.map((e) => html`<li>${e}</li>`)}</ul>`
+  : r?.saved ? html`<p class="form-msg" role="status">${n.t.saved}</p>` : '');
+
+export interface GeneralView { name: string; email: string | null; page_defaults: { logo_url?: string; brand_color?: string; language?: string; timezone?: string }; billing_status: string; paused: boolean }
+export function generalPage(n: Nav, g: GeneralView, r?: FormResult, form?: Record<string, string>) {
+  const t = n.t, d = g.page_defaults, v = (k: string, cur?: string) => form?.[k] ?? cur ?? '';
+  const main = html`${settingsHead(n, 'general')}
+${billingNotice(n, g)}
+<section class="card narrow"><p class="muted">${t.gen_intro}</p>
+<dl class="facts"><div><dt>${t.account_email}</dt><dd>${g.email ?? '-'}</dd></div></dl>
+<form method="post" action="/app/settings" novalidate>${csrfInput(n)}
+<label for="g-name">${t.gen_name}</label>
+<input type="text" id="g-name" name="name" required maxlength="100" value="${v('name', g.name)}" aria-describedby="g-name-h"><p class="hint" id="g-name-h">${t.gen_name_hint}</p>
+<h2>${t.new_webinar}</h2><p class="hint">${t.gen_new_only}</p>
+<label for="g-logo">${t.gen_logo}</label>
+<input type="url" id="g-logo" name="logo_url" maxlength="500" placeholder="https://" class="mono" spellcheck="false" value="${v('logo_url', d.logo_url)}" aria-describedby="g-logo-h"><p class="hint" id="g-logo-h">${t.gen_logo_hint}</p>
+<label for="g-brand">${t.gen_brand}</label>
+<input type="text" id="g-brand" name="brand_color" maxlength="7" pattern="#[0-9a-fA-F]{6}" placeholder="#1A73E8" class="mono" spellcheck="false" value="${v('brand_color', d.brand_color)}" aria-describedby="g-brand-h"><p class="hint" id="g-brand-h">${t.gen_brand_hint}</p>
+<label for="g-tz">${t.gen_tz}</label>
+<input type="text" id="g-tz" name="timezone" maxlength="64" placeholder="Europe/Amsterdam" spellcheck="false" value="${v('timezone', d.timezone)}" aria-describedby="g-tz-h"><p class="hint" id="g-tz-h">${t.gen_tz_hint}</p>
+<label for="g-lang">${t.gen_lang}</label>
+<select id="g-lang" name="language" aria-describedby="g-lang-h">${[['', t.gen_unset], ['en', t.lang_en], ['nl', t.lang_nl]].map(([k, label]) => html`<option value="${k}"${v('language', d.language) === k ? raw(' selected') : ''}>${label}</option>`)}</select>
+<p class="hint" id="g-lang-h">${t.gen_lang_hint}</p>
+<button class="btn btn--call" type="submit">${t.save}</button>
+${formResult(n, r)}
+</form></section>`;
+  return layout({ ...n, active: 'account' }, t.set_general, main, { wide: true });
+}
+
+/** Minutes before the start as an amount and unit for the form (days or hours when it divides evenly). */
+export const splitOffset = (min: number): [number, 'days' | 'hours' | 'minutes'] => {
+  const m = Math.abs(min);
+  return m % 1440 === 0 ? [m / 1440, 'days'] : m % 60 === 0 ? [m / 60, 'hours'] : [m, 'minutes'];
+};
+export const UNIT_MIN = { minutes: 1, hours: 60, days: 1440 } as const;
+type SlotView = { enabled: boolean; offset_minutes: number };
+/** On/off and (reminders) timing for one mail. Names: {p}enabled, {p}amount, {p}unit. */
+function timingFields(n: Nav, id: string, kind: string, slot: SlotView, opts: { prefix?: string; locked?: boolean } = {}) {
+  const t = n.t, p = opts.prefix ?? '', dis = opts.locked ? raw(' disabled') : '';
+  if (kind === 'confirmation') return html`<p class="hint timing">${t.tm_always}</p>`;
+  const [amount, unit] = splitOffset(slot.offset_minutes);
+  return html`<fieldset class="timing"${dis}><legend class="vh">${mailKind(t, kind)}</legend>
+<label class="check"><input type="checkbox" name="${p}enabled" value="1" data-timing="enabled"${slot.enabled ? raw(' checked') : ''}> <span>${t.tm_send}</span></label>
+${kind === 'live' ? html`<p class="hint">${t.tm_at_start}</p>` : html`<div class="timing__when">
+<label for="${id}-amt" class="vh">${t.tm_amount}</label><input type="number" id="${id}-amt" name="${p}amount" data-timing="amount" min="1" max="10080" step="1" value="${amount}" inputmode="numeric">
+<label for="${id}-unit" class="vh">${t.tm_unit}</label><select id="${id}-unit" name="${p}unit" data-timing="unit">${(['minutes', 'hours', 'days'] as const).map((u) => html`<option value="${u}"${u === unit ? raw(' selected') : ''}>${t[`tm_${u}`]}</option>`)}</select>
+<span>${t.tm_before}</span></div><p class="hint">${opts.locked ? t.tm_locked : t.tm_bounds}</p>`}
+</fieldset>`;
+}
+
+export interface EmailSettingsView {
+  email: string | null; mail_from_name: string | null; mail_reply_to: string | null; mail_footer: string | null;
+  mail_schedule: Record<'reminder_24h' | 'reminder_1h' | 'live', SlotView>; latest?: { id: string; title: string }; billing_status: string; paused: boolean;
+}
+export function emailSettingsPage(n: Nav, e: EmailSettingsView, r?: FormResult, form?: Record<string, string>) {
+  const t = n.t, v = (k: string, cur: string | null) => form?.[k] ?? cur ?? '';
+  const main = html`${settingsHead(n, 'email')}
+${billingNotice(n, e)}
+<section class="card narrow"><p class="muted">${t.es_intro}</p>
+<form method="post" action="/app/settings/email" novalidate>${csrfInput(n)}
+<label for="e-from">${t.es_from}</label>
+<input type="text" id="e-from" name="mail_from_name" maxlength="60" value="${v('mail_from_name', e.mail_from_name)}" aria-describedby="e-from-h"><p class="hint" id="e-from-h">${t.es_from_hint}</p>
+<label for="e-reply">${t.es_reply}</label>
+<input type="email" id="e-reply" name="mail_reply_to" maxlength="254" spellcheck="false" value="${v('mail_reply_to', e.mail_reply_to)}" aria-describedby="e-reply-h"><p class="hint" id="e-reply-h">${fill(t.es_reply_hint, { email: e.email ?? '-' })}</p>
+<label for="e-footer">${t.es_footer}</label>
+<textarea id="e-footer" name="mail_footer" rows="3" maxlength="500" aria-describedby="e-footer-h">${v('mail_footer', e.mail_footer)}</textarea><p class="hint" id="e-footer-h">${t.es_footer_hint}</p>
+<h2>${t.es_sched_title}</h2><p class="hint">${t.es_sched_intro}</p>
+<ol class="sched">${(['reminder_24h', 'reminder_1h', 'live'] as const).map((k) => html`<li><h3>${mailKind(t, k)}</h3>${timingFields(n, `es-${k}`, k, e.mail_schedule[k], { prefix: `${k}.` })}</li>`)}</ol>
+<button class="btn btn--call" type="submit">${t.save}</button>
+${formResult(n, r)}
+</form></section>
+<section class="card narrow" aria-labelledby="es-test-h"><h2 id="es-test-h">${t.es_test_title}</h2>
+${e.latest && e.email ? html`<p class="muted">${fill(t.es_test_hint, { title: e.latest.title, email: e.email })}</p>
+<form class="api-form" data-api="POST /app/api/v1/webinars/${e.latest.id}/emails/test" novalidate><input type="hidden" name="kind" value="confirmation">
+<button class="btn" type="submit" data-busy="${t.saving}" data-saved="${fill(t.em_test_sent, { to: e.email })}">${t.es_test}</button>${formError}</form>`
+    : html`<p class="muted">${e.email ? t.es_test_none : t.em_test_none}</p>`}
 </section>`;
-  return layout({ ...n, active: 'account' }, t.acc_title, main, { wide: true });
+  return layout({ ...n, active: 'account' }, t.set_email, main, { wide: true });
+}
+
+export interface BillingView {
+  plan: string | null; billing_status: string; refundable_until: string | null; paused: boolean;
+  addon?: { on: boolean; flash?: 'on' | 'off'; where: string }; // the agent add-on; undefined = not offered on this server or account
+}
+export function billingPage(n: Nav, a: BillingView) {
+  const t = n.t, bs = a.billing_status;
+  const status = (t as Record<string, string>)[`bs_${bs}`] ?? bs;
+  const stripe = bs !== 'manual';
+  const urgent = a.paused || bs === 'past_due';
+  const main = html`${settingsHead(n, 'billing')}
+${billingNotice(n, a)}
+<section class="card narrow" id="billing">
+<dl class="facts">
+<div><dt>${t.plan}</dt><dd>${a.plan ? a.plan[0]!.toUpperCase() + a.plan.slice(1) : t.plan_none}</dd></div>
+<div><dt>${t.billing_status}</dt><dd>${status}</dd></div>
+${a.refundable_until ? html`<div><dt>${t.refund_until}</dt><dd>${when(a.refundable_until, n.lang)}</dd></div>` : ''}
+</dl>
+${stripe ? html`<form method="post" action="/app/billing/portal" class="billing-form">${csrfInput(n)}<button class="btn${urgent ? ' btn--call' : ''}" type="submit">${t.billing_manage}</button><p class="hint">${t.bl_portal_hint}</p></form>
+`
+    : html`<p class="hint">${t.billing_manual_hint}</p>`}
+</section>
+${a.addon ? addonCard(n, a.addon, bs === 'active' || bs === 'trialing') : ''}`;
+  return layout({ ...n, active: 'account' }, t.set_billing, main, { wide: true });
+}
+
+/** Settings > Billing: the agent add-on (Webinarclose AI) on or off. Adding needs an active subscription. */
+function addonCard(n: Nav, a: { on: boolean; flash?: 'on' | 'off'; where: string }, canAdd: boolean) {
+  const t = n.t;
+  return html`<section class="card narrow" id="agent-addon" aria-labelledby="addon-h">
+<h2 id="addon-h">${t.addon_title} <span class="status status--${a.on ? 'live' : 'ended'}">${a.on ? t.ai_status_on : t.ai_status_off}</span></h2>
+${a.flash ? html`<p class="form-msg" role="status">${a.flash === 'on' ? t.addon_added : t.addon_removed}</p>` : ''}
+<p class="muted">${fill(t.addon_body, { where: a.where })}</p>
+<p><strong>${t.addon_price}</strong></p>
+<form method="post" action="/app/billing/agent-addon">${csrfInput(n)}<input type="hidden" name="enabled" value="${a.on ? '0' : '1'}">
+${a.on ? html`<button class="btn btn--quiet" type="submit">${t.addon_remove}</button><p class="hint">${t.addon_remove_hint}</p>`
+    : canAdd ? html`<button class="btn" type="submit">${t.addon_add}</button><p class="hint">${t.addon_add_hint}</p>` : html`<p class="hint">${t.addon_err_billing}</p>`}
+</form>
+</section>`;
+}
+
+export function privacyPage(n: Nav, a: { billing_status: string; paused: boolean; canDelete: boolean }, error?: string) {
+  const t = n.t;
+  const main = html`${settingsHead(n, 'privacy')}
+${billingNotice(n, a)}
+<p class="muted">${t.pv_intro}</p>
+<section class="card narrow" aria-labelledby="pv-ex"><h2 id="pv-ex">${t.pv_export}</h2><p class="muted">${t.pv_export_hint}</p>
+<a class="btn" href="/app/settings/privacy/export" download>${t.pv_export_btn}</a></section>
+<section class="card narrow" id="sessions"><h2>${t.logout_all_title}</h2><p class="muted">${t.logout_all_hint}</p>
+<form method="post" action="/app/logout-all">${csrfInput(n)}<button class="btn btn--danger" type="submit">${t.logout_all}</button></form>
+</section>
+<section class="card narrow" aria-labelledby="pv-del"><h2 id="pv-del">${t.pv_delete}</h2><p class="muted">${t.pv_delete_hint}</p>
+${a.canDelete ? html`<form method="post" action="/app/settings/privacy/delete" novalidate>${csrfInput(n)}
+<label for="pv-confirm">${t.pv_delete_label}</label>
+<input type="text" id="pv-confirm" name="confirm" required autocomplete="off" spellcheck="false" class="mono" pattern="DELETE"${error ? raw(' aria-invalid="true" aria-describedby="pv-err"') : ''}>
+${error ? html`<p class="form-msg err" id="pv-err" role="alert">${error}</p>` : ''}
+<button class="btn btn--danger" type="submit">${t.pv_delete_btn}</button></form>`
+    : html`<p class="hint">${t.pv_delete_key}</p>`}
+</section>`;
+  return layout({ ...n, active: 'account' }, t.set_privacy, main, { wide: true });
 }
 
 const scopeChip = (t: HostCopy, x: Scope) => html`<span class="scope scope--${x}">${t[`scope_${x}`]}</span>`;
@@ -726,6 +998,7 @@ function auditSection(n: Nav, a: AccountInfo) {
   const keys = new Map(a.keys.map((k) => [k.id, k]));
   const who = (r: AuditView) => {
     if (r.actor === 'session') return html`${t.who_session}`;
+    if (r.actor === 'agent') return html`${t.who_agent}`;
     const k = r.key_id ? keys.get(r.key_id) : undefined;
     const name = k ? html`<code>${k.display}</code>${k.label ? html` <span class="muted">${k.label}</span>` : ''}` : html`${t.who_key_gone}`;
     return r.actor === 'oauth' ? html`${t.who_oauth}<br>${name}` : name;
@@ -792,4 +1065,172 @@ ${copyBox('claim-cli', mcpCli(v.apiKey), t, t.claim_cli)}
   }
   // The key is shown once: a language switch would reload the page and lose it, so the key view has no toggle.
   return layout({ ...n, hideLang: v.kind === 'key' }, v.kind === 'key' ? t.claim_title : t.claim_wait_title, main, { refresh });
+}
+
+// ---------- emails tab ----------
+
+/** GET /v1/webinars/:id/emails (src/emails-api.ts emailTexts). */
+interface EmailText { effective: string; default: string; overridden: boolean; preview: string }
+export interface EmailsView {
+  emails_enabled: boolean; merge_fields: string[];
+  kinds: { kind: string; send: { when: 'on_registration' | 'before_start' | 'at_start'; offset_minutes: number | null; scheduled_at: string | null; enabled?: boolean }; subject: EmailText; intro: EmailText }[];
+}
+const mailKind = (t: HostCopy, k: string) => (t as Record<string, string>)[`mk_${k}`] ?? k;
+
+export function emailsPage(n: Nav, w: ApiWebinar, v: EmailsView) {
+  const t = n.t;
+  const sendWhen = (s: EmailsView['kinds'][number]['send']) => {
+    if (s.when === 'on_registration') return t.em_when_registration;
+    if (s.enabled === false) return t.tm_off;
+    if (s.when === 'at_start') return t.em_when_start;
+    const [a, u] = splitOffset(s.offset_minutes ?? 0);
+    const one = { hours: t.em_hour, days: t.em_day, minutes: t.em_minute }[u], many = { hours: t.em_hours, days: t.em_days, minutes: t.em_minutes }[u];
+    return fill(t.em_when_before, { n: a === 1 ? one : fill(many, { n: String(a) }) });
+  };
+  // After the end nothing can change (the mails went out); while live only the texts of later mails could, but the
+  // timing is fixed. Read-only after the end: inputs disabled, no save buttons.
+  const ended = w.status === 'ended', locked = w.status !== 'scheduled';
+  const ro = ended ? raw(' disabled') : '';
+  const mail = (k: EmailsView['kinds'][number], i: number) => html`<li><form class="card mail-form${k.send.enabled === false ? ' mail-form--off' : ''}" data-kind="${k.kind}" novalidate>
+<div class="mail-form__head"><span class="mail-form__num" aria-hidden="true">${i + 1}</span><div><h2 id="mh-${k.kind}">${mailKind(t, k.kind)}</h2>
+<p class="muted">${sendWhen(k.send)}${k.send.scheduled_at && w.status === 'scheduled' ? html` · ${when(k.send.scheduled_at, n.lang)}` : ''}</p></div></div>
+${ended ? '' : timingFields(n, `mt-${k.kind}`, k.kind, { enabled: k.send.enabled !== false, offset_minutes: k.send.offset_minutes ?? 0 }, { locked })}
+<label for="ms-${k.kind}">${t.em_subject_label}</label>
+<input type="text" id="ms-${k.kind}" name="subject" maxlength="200"${ro} value="${k.subject.overridden ? k.subject.effective : ''}" placeholder="${k.subject.default}" aria-describedby="ms-${k.kind}-d">
+${ended ? '' : html`<p class="hint" id="ms-${k.kind}-d">${k.subject.overridden ? t.em_own : t.em_default}</p>`}
+<label for="mi-${k.kind}">${t.mail_intro}</label>
+<textarea id="mi-${k.kind}" name="intro" rows="3" maxlength="2000"${ro} placeholder="${k.intro.default}" aria-describedby="mi-${k.kind}-d">${k.intro.overridden ? k.intro.effective : ''}</textarea>
+${ended ? '' : html`<p class="hint" id="mi-${k.kind}-d">${k.intro.overridden ? t.em_own : t.em_default}</p>`}
+<div class="mail-form__act">
+${ended ? '' : html`<button class="btn" type="submit">${t.em_save}</button>`}
+<button class="btn btn--quiet" type="button" data-mail-preview>${t.em_preview}</button>
+<button class="btn btn--quiet" type="button" data-mail-test${v.emails_enabled ? '' : raw(' disabled')}>${t.em_test}</button>
+${!ended && (k.subject.overridden || k.intro.overridden) ? html`<button class="link" type="button" data-mail-reset>${t.em_reset}</button>` : ''}
+</div>
+${formError}
+</form></li>`;
+  const copy = {
+    saved: t.saved, error: t.error_generic, test_sent: t.em_test_sent, no_account_email: t.em_test_none, rate_limited: t.em_test_rate,
+    preview_of: t.em_preview_of, kinds: Object.fromEntries(v.kinds.map((k) => [k.kind, mailKind(t, k.kind)])),
+  };
+  const main = html`${webinarHead(n, w, 'emails')}
+<p class="muted lead-in">${ended ? t.em_intro_ended : t.em_intro}</p>
+${ended ? html`<p class="alert">${t.em_ended_note}</p>` : ''}
+<div class="editor" id="mail-editor" data-id="${w.id}">
+<div class="mail-list">
+${ended ? '' : html`<form class="api-form card mail-switch" data-api="PATCH /app/api/v1/webinars/${w.id}" data-done="saved" data-reload-on-save novalidate>
+<label class="check"><input type="checkbox" name="emails_enabled" data-type="boolean"${w.emails_enabled ? raw(' checked') : ''}> <span>${t.em_on}</span></label>
+${w.emails_enabled ? '' : html`<p class="alert">${t.em_off_note}</p>`}
+<button class="btn btn--quiet" type="submit" data-busy="${t.saving}" data-saved="${t.saved}">${t.save}</button>${formError}
+</form>
+<section class="card mail-fields" aria-labelledby="mf-h"><h2 id="mf-h">${t.em_fields}</h2><p class="hint">${t.em_fields_hint}</p>
+<p class="chips">${[...new Set(v.merge_fields)].map((f) => html`<button type="button" class="chip chip--btn mono" data-merge="{${f}}">{${f}}</button>`)}</p></section>`}
+<ol class="mails">${v.kinds.map(mail)}</ol>
+<section class="card" aria-labelledby="after-h"><h2 id="after-h">${t.em_after_title}</h2>
+<h3>${t.em_replay}</h3><p class="muted">${t.em_replay_body}</p>
+<h3>${t.em_followup}</h3><p class="muted">${t.em_followup_body}</p>
+<a class="btn btn--quiet" href="/app/webinars/${w.id}/results#call-list">${t.em_open_results}</a>
+</section>
+</div>
+<section class="editor__preview" id="preview" aria-label="${t.em_preview}">
+<h2>${t.em_preview}</h2><p class="hint">${t.em_preview_hint}</p>
+<p class="mail-subj" aria-live="polite"><span class="muted" data-preview-of></span><br><strong data-preview-subject></strong></p>
+<ul class="errors" hidden></ul>
+<iframe title="${t.em_preview}" sandbox="" class="preview preview--mail" src="about:blank"></iframe>
+</section>
+</div>`;
+  return layout({ ...n, active: 'webinars' }, t.em_title, main, { wide: true, data: { 'mail-copy': copy } });
+}
+
+// ---------- registrant detail ----------
+
+/** GET /v1/registrations/:id/context (src/followups.ts), the parts the page shows. */
+export interface LeadContextView {
+  registration: { id: string; email: string; name: string; answers: Record<string, unknown>; utm: Record<string, string>; source: string; created_at: string };
+  watch: { minutes: number; pct: number; duration_min: number; sessions: number };
+  chat: { text: string; hidden: boolean; offset: string }[];
+  polls: { question: string; answers: string[] }[];
+  cta_clicks: { key: string | null; offset: string }[];
+  score: { score: number; tier: Tier; next_step: string; reasons: { text: string; points: number }[] };
+  mail: { unsubscribed: boolean; suppressed: boolean; outbox: { kind: string; status: string; send_at: string; sent_at: string | null }[]; followup: { status: string; subject: string } | null };
+  other_registrations: { webinar_id: string; webinar_title: string; starts_at: string; attended: boolean }[];
+}
+
+export function registrantPage(n: Nav, w: ApiWebinar, x: LeadContextView) {
+  const t = n.t, r = x.registration;
+  const st: RegFilter = x.watch.sessions > 0 ? 'attended' : w.status === 'ended' ? 'noshow' : 'pending';
+  const fieldsDef = resolveFields(w.page);
+  const answers = fieldsDef.filter((f) => r.answers[f.key] !== undefined && r.answers[f.key] !== '');
+  const msLabel = (s: string) => (t as Record<string, string>)[`ms_${s}`] ?? s;
+  const list = <T>(items: T[], f: (i: T) => H) => (items.length ? html`<ul class="plain">${items.map((i) => html`<li>${f(i)}</li>`)}</ul>` : html`<p class="muted">${t.reg_none}</p>`);
+  const main = html`${webinarHead(n, w, 'registrants')}
+<p class="crumb"><a href="/app/webinars/${w.id}/registrants">${t.reg_back}</a></p>
+<div class="head"><h2 class="h1ish">${r.name}</h2><span class="rst rst--${st}">${regLabel(t, st)}</span></div>
+<p><a href="mailto:${r.email}">${r.email}</a></p>
+${x.mail.suppressed ? html`<p class="alert">${t.reg_suppressed}</p>` : x.mail.unsubscribed ? html`<p class="alert">${t.reg_unsub}</p>` : ''}
+<div class="grid2">
+<div>
+<section class="card"><h2>${t.reg_detail}</h2><dl class="facts">
+<div><dt>${t.reg_registered}</dt><dd>${when(r.created_at, n.lang)}</dd></div>
+<div><dt>${t.reg_source}</dt><dd>${r.utm.source ?? r.source}</dd></div>
+<div><dt>${t.reg_watch}</dt><dd>${x.watch.sessions ? fill(t.reg_watch_val, { min: String(x.watch.minutes), total: String(x.watch.duration_min), pct: String(x.watch.pct) }) : '-'}</dd></div>
+<div><dt>${t.reg_sessions}</dt><dd>${x.watch.sessions}</dd></div>
+${answers.map((f) => html`<div><dt>${f.label}</dt><dd>${String(r.answers[f.key])}</dd></div>`)}
+</dl></section>
+<section class="card"><h2>${t.reg_activity}</h2>
+<h3>${t.reg_chat}</h3>${list(x.chat.filter((m) => !m.hidden), (m) => html`<span class="muted mono">${m.offset}</span> ${m.text}`)}
+<h3>${t.reg_polls}</h3>${list(x.polls, (p) => html`${p.question}: <strong>${p.answers.join(', ')}</strong>`)}
+<h3>${t.reg_ctas}</h3>${list(x.cta_clicks, (c) => html`<span class="muted mono">${c.offset}</span> ${c.key ?? ''}`)}
+</section>
+</div>
+<div>
+<section class="card"><h2>${t.reg_score}</h2>
+<p><span class="tier tier--${x.score.tier}">${t[`tier_${x.score.tier}`]}</span> <strong>${x.score.score}</strong></p>
+<p><span class="muted">${t.cl_next}:</span> <strong>${(t as Record<string, string>)[`next_${x.score.next_step}`] ?? x.score.next_step}</strong></p>
+${x.score.reasons.length ? html`<ul class="reasons">${x.score.reasons.map((s) => html`<li>${s.text}${s.points ? html` <span class="pts">${s.points > 0 ? '+' : ''}${s.points}</span>` : ''}</li>`)}</ul>` : ''}
+</section>
+<section class="card"><h2>${t.reg_mails}</h2>
+${list(x.mail.outbox, (m) => html`<span>${mailKind(t, m.kind)}</span> <span class="fu-st fu-st--${m.status === 'sent' ? 'sent' : m.status === 'skipped' || m.status === 'failed' ? 'skipped' : 'draft'}">${msLabel(m.status)}</span> <span class="muted small">${when(m.sent_at ?? m.send_at, n.lang)}</span>`)}
+<h3>${t.reg_followup}</h3>
+${x.mail.followup ? html`<p>${x.mail.followup.subject} <span class="fu-st fu-st--${x.mail.followup.status}">${fuLabel(t, x.mail.followup.status)}</span></p>` : html`<p class="muted">${t.fu_none}</p>`}
+${w.status === 'ended' ? html`<a class="btn btn--quiet" href="/app/webinars/${w.id}/results#lead-${r.id}">${t.em_open_results}</a>` : ''}
+</section>
+${x.other_registrations.length ? html`<section class="card"><h2>${t.reg_other}</h2>${list(x.other_registrations, (o) => html`<a href="/app/webinars/${o.webinar_id}">${o.webinar_title}</a> <span class="muted small">${whenShort(o.starts_at, n.lang)} · ${o.attended ? t.f_attended : t.f_noshow}</span>`)}</section>` : ''}
+</div>
+</div>`;
+  return layout({ ...n, active: 'webinars' }, `${r.name} | ${t.reg_title}`, main, { wide: true });
+}
+
+// ---------- connect your agent ----------
+
+export function connectPage(n: Nav, a: { connections: ConnectionView[]; keys: ApiKeyView[] }) {
+  const t = n.t;
+  const used = a.keys.filter((k) => !k.revoked_at && k.last_used_at).sort((x, y) => y.last_used_at!.localeCompare(x.last_used_at!)).slice(0, 5);
+  const steps = (...s: H[]) => html`<ol class="howto">${s.map((x) => html`<li>${x}</li>`)}</ol>`;
+  const main = html`<p class="crumb"><a href="/app/account">${t.nav_account}</a></p>
+<h1>${t.ag_title}</h1>
+<p class="muted lead-in">${t.ag_intro}</p>
+<div class="grid2">
+<div>
+<section class="card" id="claude"><h2>${t.ag_claude}</h2>
+${steps(html`${t.ag_claude_1}`, html`${t.ag_claude_2}${copyBox('ag-claude-url', MCP_URL, t, 'MCP URL')}`, html`${t.ag_claude_3}`)}
+</section>
+<section class="card" id="chatgpt"><h2>${t.ag_chatgpt}</h2>
+${steps(html`${t.ag_chatgpt_1}`, html`${t.ag_chatgpt_2}${copyBox('ag-gpt-url', MCP_URL, t, 'MCP URL')}`, html`${t.ag_chatgpt_3}`)}
+</section>
+<section class="card" id="code"><h2>${t.ag_code}</h2>
+${steps(html`${t.ag_code_1} <a href="/app/account#keys">${t.ag_keys_link}</a>`, html`${t.ag_code_2}${copyBox('ag-cli', mcpCli('wc_live_...'), t, 'Claude Code')}${copyBox('ag-json', mcpSnippet('wc_live_...'), t, 'JSON', true)}`)}
+</section>
+</div>
+<div>
+<section class="card" id="check" aria-labelledby="check-h"><h2 id="check-h">${t.ag_check}</h2><p class="muted">${t.ag_check_hint}</p>
+${a.connections.length || used.length ? html`<ul class="rows rows--plain">
+${a.connections.map((c) => html`<li class="row"><span class="row__main"><strong>${c.name}</strong><span class="muted">${fill(t.ag_used, { date: c.last_used_at ? shortLabel(c.last_used_at, n.lang) : t.never })}</span></span>${scopeChip(t, c.scope)}</li>`)}
+${used.map((k) => html`<li class="row"><span class="row__main"><strong>${fill(t.ag_key_used, { key: k.display })}</strong><span class="muted">${k.label ? `${k.label} · ` : ''}${fill(t.ag_used, { date: shortLabel(k.last_used_at!, n.lang) })}</span></span>${k.scope ? scopeChip(t, k.scope) : ''}</li>`)}
+</ul>` : html`<p class="muted" role="status">${t.ag_none}</p>`}
+<a class="btn btn--quiet" href="/app/account/connect#check">${t.ag_reload}</a>
+</section>
+</div>
+</div>`;
+  return layout({ ...n, active: 'account' }, t.ag_title, main, { wide: true });
 }

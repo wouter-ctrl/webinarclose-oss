@@ -147,6 +147,7 @@ describe('MCP error codes (code L9)', () => {
   const NOT_V1 = new Set([
     'already_answered', 'host_only', 'viewer_only', 'already_claimed', 'claim_expired', 'csrf_failed',
     'daily_cap', 'plan_unavailable', 'origin_not_allowed', 'webinar_unavailable', 'invalid_signature', 'webhook_not_configured',
+    'receiving_not_configured', 'fetch_failed',
   ]);
   const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true })
     .flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name)) : e.name.endsWith('.ts') ? [join(dir, e.name)] : []));

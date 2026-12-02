@@ -59,7 +59,7 @@ describe('PATCH /v1/tenant', () => {
     expect((await call('PATCH', '/v1/tenant', { hide_badge: false })).json).toEqual({ hide_badge: false, badge: true });
     expect((await call('PATCH', '/v1/tenant', { assistant_name: 'x'.repeat(41) })).status).toBe(400);
     expect((await call('PATCH', '/v1/tenant', { allowed_origins: ['https://acme.test/path'] })).status).toBe(400);
-    expect((await call('PATCH', '/v1/tenant', { name: 'Other' })).status).toBe(400);
+    expect((await call('PATCH', '/v1/tenant', { publishable_key: 'Other' })).status).toBe(400); // name is a setting since round 2; unknown fields stay a 400
   });
 
   it('needs admin scope (table + tool filter; the 403 itself once the safety middleware is active)', async (ctx) => {

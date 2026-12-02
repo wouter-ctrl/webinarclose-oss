@@ -7,8 +7,11 @@ export type PlanPrices = Omit<Record<Plan, string>, 'scale'> & { scale?: string 
 export interface StripeConfig {
   secretKey: string;     // sk_test_... / sk_live_...
   webhookSecret: string; // whsec_...
+  agentAddonCents?: number; // STRIPE_AGENT_ADDON_CENTS: the add-on's net monthly price, for the refund guard only
+  agentAddonPrice?: string; // STRIPE_PRICE_AGENT_ADDON: subscription item that turns on Webinarclose AI (agent_plan)
   prices: PlanPrices; // Stripe price ids for the EUR 5 / 15 / 39 / 79 monthly prices; scale optional
-  publicUrl: string;     // base URL of this API (it also serves the host app): checkout success/cancel, portal return to /app/account
+  automaticTax?: boolean; // STRIPE_AUTOMATIC_TAX=on: Stripe Tax computes VAT, Checkout collects address + VAT id (needs Stripe Tax set up in the account)
+  publicUrl: string;     // base URL of this API (it also serves the host app): checkout success/cancel, portal return to /app/settings/billing
 }
 
 const SIGNATURE_TOLERANCE_S = 300;
@@ -55,7 +58,7 @@ function form(params: Record<string, string | number | undefined>): string {
 }
 
 /**
- * The only way this app talks to Stripe. Outbound guard: fixed origin, six fixed operations,
+ * The only way this app talks to Stripe. Outbound guard: fixed origin, a fixed set of operations,
  * ids checked against Stripe's id shape before they go into a path, idempotency keys on writes.
  */
 export function stripeClient(cfg: StripeConfig, fetchImpl: typeof fetch = fetch) {
@@ -81,19 +84,25 @@ export function stripeClient(cfg: StripeConfig, fetchImpl: typeof fetch = fetch)
   };
 
   return {
-    createCheckoutSession: (plan: Plan, email?: string) => {
+    /** agent: also the agent add-on (STRIPE_PRICE_AGENT_ADDON) as a second line on the same subscription. */
+    /** profile: from /app/signup (our own validated form), carried in metadata so the webhook can name the tenant. */
+    createCheckoutSession: (plan: Plan, email?: string, agent = false, profile?: { name: string; company: string; lang: 'en' | 'nl' }) => {
       // Defence in depth: never ask Stripe for a checkout without a price.
       const price = cfg.prices[plan];
       if (!price) return Promise.reject(new StripeError(503, 'plan_unavailable', `no Stripe price is set for the ${plan} plan`));
+      if (agent && !cfg.agentAddonPrice) return Promise.reject(new StripeError(503, 'addon_unavailable', 'no Stripe price is set for the agent add-on'));
       return call<{ id: string; url: string }>('POST', '/v1/checkout/sessions', form({
         mode: 'subscription',
         'line_items[0][price]': price,
         'line_items[0][quantity]': 1,
+        ...(agent ? { 'line_items[1][price]': cfg.agentAddonPrice, 'line_items[1][quantity]': 1, 'metadata[agent_addon]': '1' } : {}),
         'metadata[plan]': plan,
+        ...(profile ? { 'metadata[contact_name]': profile.name, 'metadata[company]': profile.company, 'metadata[lang]': profile.lang } : {}),
         'subscription_data[metadata][plan]': plan,
         allow_promotion_codes: 'true', // coupons like PRODUCTHUNT; the webhook checks the price id, not the amount
         payment_method_collection: 'always', // a card on file even when a 100% code makes the first invoice zero
         customer_email: email,
+        ...(cfg.automaticTax ? { 'automatic_tax[enabled]': 'true', 'tax_id_collection[enabled]': 'true', billing_address_collection: 'required' } : {}),
         success_url: `${cfg.publicUrl}/billing/claim?session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${cfg.publicUrl}/`,
       }));
@@ -106,10 +115,33 @@ export function stripeClient(cfg: StripeConfig, fetchImpl: typeof fetch = fetch)
         .data.map((li) => li.price?.id ?? ''),
     createPortalSession: async (customerId: string) =>
       call<{ id: string; url: string }>('POST', '/v1/billing_portal/sessions',
-        form({ customer: id(customerId, 'cus'), return_url: `${cfg.publicUrl}/app/account` })),
+        form({ customer: id(customerId, 'cus'), return_url: `${cfg.publicUrl}/app/settings/billing` })),
     refundCharge: async (chargeId: string) =>
       call<{ id: string; status: string; amount: number }>('POST', '/v1/refunds',
         form({ charge: id(chargeId, 'ch'), reason: 'requested_by_customer' }), `wc-refund-${chargeId}`),
+    /** Price id per item of a subscription (the agent add-on is found by its price). */
+    getSubscriptionItems: async (subscriptionId: string) =>
+      (await call<{ items?: { data?: { id: string; price?: { id?: string } | null }[] } }>('GET', `/v1/subscriptions/${id(subscriptionId, 'sub')}`))
+        .items?.data?.map((i) => ({ id: i.id, price: i.price?.id ?? '' })) ?? [],
+    /**
+     * Adds the agent add-on to a running subscription. Charged now, prorated for the rest of the period
+     * (always_invoice), and refused when that payment fails (error_if_incomplete), so access is never ahead of payment.
+     */
+    addAgentAddon: async (subscriptionId: string, idempotencyKey: string) => {
+      if (!cfg.agentAddonPrice) throw new StripeError(503, 'addon_unavailable', 'no Stripe price is set for the agent add-on');
+      return call<{ id: string }>('POST', '/v1/subscription_items', form({
+        subscription: id(subscriptionId, 'sub'), price: cfg.agentAddonPrice, quantity: 1,
+        proration_behavior: 'always_invoice', payment_behavior: 'error_if_incomplete',
+      }), idempotencyKey);
+    },
+    /** Removes the add-on item. No credit for the rest of the period (proration none): the agent stops now. */
+    removeSubscriptionItem: async (itemId: string) => {
+      try {
+        await call('DELETE', `/v1/subscription_items/${id(itemId, 'si')}?${form({ proration_behavior: 'none' })}`);
+      } catch (e) {
+        if (!(e instanceof StripeError && e.status === 404)) throw e; // already gone is fine
+      }
+    },
     cancelSubscription: async (subscriptionId: string) => {
       try {
         await call('DELETE', `/v1/subscriptions/${id(subscriptionId, 'sub')}`);
