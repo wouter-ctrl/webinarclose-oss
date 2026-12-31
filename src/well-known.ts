@@ -5,7 +5,7 @@ import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import type { AgenticCtx } from './agentic.js';
 import type { Env } from './http.js';
 import { SCOPES } from './scopes.js';
-import { inputShape, type ToolDef } from './mcp/tool.js';
+import { inputShape, toolAnnotations, type ToolDef } from './mcp/tool.js';
 import { TOOLS } from './mcp/tools/index.js';
 
 /**
@@ -49,11 +49,7 @@ const toolCard = (def: ToolDef) => ({
   title: def.title,
   description: def.description,
   inputSchema: z.toJSONSchema(z.object(inputShape(def)), { io: 'input', unrepresentable: 'any' }),
-  annotations: {
-    ...(def.kind === 'read' ? { readOnlyHint: true } : {}),
-    ...(def.destructive ? { destructiveHint: true } : {}),
-    ...(def.idempotent ? { idempotentHint: true } : {}),
-  },
+  annotations: toolAnnotations(def),
   _meta: { group: def.group, scope: def.scope, rest: def.rest },
 });
 

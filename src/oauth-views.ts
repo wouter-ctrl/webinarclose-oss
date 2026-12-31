@@ -23,12 +23,21 @@ export function sendOAuthPage(c: Context, livekitUrl: string, body: string, stat
   return c.html(body, status);
 }
 
-export function loginFirstPage(n: Nav, oc: OAuthCopy, client: string) {
+/**
+ * signup (WC_OAUTH_SIGNUP=on with Stripe set): someone who found Webinarclose in an MCP directory and has no account
+ * gets a way in instead of a dead end. The saved /oauth/authorize return cookie survives Stripe Checkout (30 min,
+ * SameSite=Lax on a top-level GET), and /billing/claim sends a fresh account back to this consent flow.
+ */
+export function loginFirstPage(n: Nav, oc: OAuthCopy, client: string, signup = false) {
+  const plan = n.lang === 'nl' ? '/app/signup?plan=starter&lang=nl' : '/app/signup?plan=starter';
   return layout(n, fill(oc.login_title, { client }), html`<section class="card narrow">
 <h1>${fill(oc.login_title, { client })}</h1>
 <p>${fill(oc.login_body, { client })}</p>
 <a class="btn btn--call" href="/app/login">${oc.login_button}</a>
 <p class="muted">${fill(oc.login_hint, { client })}</p>
+${signup ? html`<hr>
+<p><strong>${oc.signup_lead}</strong> <a href="${plan}">${oc.signup_cta}</a></p>
+<p class="muted">${fill(oc.signup_hint, { client })}</p>` : ''}
 </section>`);
 }
 

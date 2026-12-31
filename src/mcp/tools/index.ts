@@ -16,6 +16,9 @@ export const TOOLS: readonly ToolDef[] = [
 /** /v1 routes with no tool on purpose (PLAN.md section 3), "METHOD /path/:param" -> reason. The parity test asserts it. */
 export const REST_ONLY: Record<string, string> = {
   'POST /v1/webinars/:id/join': 'LiveKit credentials are for humans, not agents',
+  'GET /v1/webinars/:id/presenters': 'presenter studio links are managed by the host, for humans',
+  'POST /v1/webinars/:id/presenters': 'mints a login-less studio link for a human',
+  'DELETE /v1/webinars/:id/presenters/:pid': 'presenter studio links are managed by the host, for humans',
   'POST /v1/billing/refund': 'moves money',
   'POST /v1/billing/agent-addon': 'moves money (adds a paid subscription item); the host does it in Settings, Billing',
   'DELETE /v1/tenant': 'irreversible account deletion',

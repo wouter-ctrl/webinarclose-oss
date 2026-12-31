@@ -10,11 +10,27 @@ export interface StripeConfig {
   agentAddonCents?: number; // STRIPE_AGENT_ADDON_CENTS: the add-on's net monthly price, for the refund guard only
   agentAddonPrice?: string; // STRIPE_PRICE_AGENT_ADDON: subscription item that turns on Webinarclose AI (agent_plan)
   prices: PlanPrices; // Stripe price ids for the EUR 5 / 15 / 39 / 79 monthly prices; scale optional
+  checkoutRecovery?: boolean; // WC_CHECKOUT_RECOVERY=on: consent box + Stripe recovery link + shorter expiry, so an abandoned checkout can get one mail (billing.ts)
   automaticTax?: boolean; // STRIPE_AUTOMATIC_TAX=on: Stripe Tax computes VAT, Checkout collects address + VAT id (needs Stripe Tax set up in the account)
   publicUrl: string;     // base URL of this API (it also serves the host app): checkout success/cancel, portal return to /app/settings/billing
 }
 
 const SIGNATURE_TOLERANCE_S = 300;
+
+/** An abandoned session expires (and fires checkout.session.expired) this long after creation. Stripe: 30 min to 24 h. */
+export const CHECKOUT_RECOVERY_EXPIRES_S = 2 * 3600;
+
+/**
+ * Checkout Session params for abandoned-cart recovery (docs.stripe.com/payments/checkout/abandoned-carts):
+ * ask for promotions consent, have Stripe make a 30-day recovery URL on expiry, keep promotion codes on the copy,
+ * and expire after 2 h instead of 24 h so the mail arrives while the buyer still remembers.
+ */
+export const checkoutRecoveryParams = (nowMs: number) => ({
+  'consent_collection[promotions]': 'auto',
+  'after_expiration[recovery][enabled]': 'true',
+  'after_expiration[recovery][allow_promotion_codes]': 'true',
+  expires_at: Math.floor(nowMs / 1000) + CHECKOUT_RECOVERY_EXPIRES_S,
+});
 
 /** Keys minted by a test-mode Stripe account are wc_test_ keys, so a sandbox purchase never looks live. */
 export const stripeKeyMode = (secretKey: string): 'live' | 'test' => (/^(sk|rk)_test_/.test(secretKey) ? 'test' : 'live');
@@ -86,7 +102,7 @@ export function stripeClient(cfg: StripeConfig, fetchImpl: typeof fetch = fetch)
   return {
     /** agent: also the agent add-on (STRIPE_PRICE_AGENT_ADDON) as a second line on the same subscription. */
     /** profile: from /app/signup (our own validated form), carried in metadata so the webhook can name the tenant. */
-    createCheckoutSession: (plan: Plan, email?: string, agent = false, profile?: { name: string; company: string; lang: 'en' | 'nl' }) => {
+    createCheckoutSession: (plan: Plan, email?: string, agent = false, profile?: { name: string; company: string; lang: 'en' | 'nl'; source?: string }) => {
       // Defence in depth: never ask Stripe for a checkout without a price.
       const price = cfg.prices[plan];
       if (!price) return Promise.reject(new StripeError(503, 'plan_unavailable', `no Stripe price is set for the ${plan} plan`));
@@ -97,11 +113,12 @@ export function stripeClient(cfg: StripeConfig, fetchImpl: typeof fetch = fetch)
         'line_items[0][quantity]': 1,
         ...(agent ? { 'line_items[1][price]': cfg.agentAddonPrice, 'line_items[1][quantity]': 1, 'metadata[agent_addon]': '1' } : {}),
         'metadata[plan]': plan,
-        ...(profile ? { 'metadata[contact_name]': profile.name, 'metadata[company]': profile.company, 'metadata[lang]': profile.lang } : {}),
+        ...(profile ? { 'metadata[contact_name]': profile.name, 'metadata[company]': profile.company, 'metadata[lang]': profile.lang, 'metadata[source]': profile.source } : {}),
         'subscription_data[metadata][plan]': plan,
         allow_promotion_codes: 'true', // coupons like PRODUCTHUNT; the webhook checks the price id, not the amount
         payment_method_collection: 'always', // a card on file even when a 100% code makes the first invoice zero
         customer_email: email,
+        ...(cfg.checkoutRecovery ? checkoutRecoveryParams(Date.now()) : {}),
         ...(cfg.automaticTax ? { 'automatic_tax[enabled]': 'true', 'tax_id_collection[enabled]': 'true', billing_address_collection: 'required' } : {}),
         success_url: `${cfg.publicUrl}/billing/claim?session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${cfg.publicUrl}/`,

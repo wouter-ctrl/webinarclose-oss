@@ -1,6 +1,6 @@
 // External uptime check for a Webinarclose server. Runs on ANOTHER machine (deploy/wc-uptime.timer, every minute):
 //   node_modules/.bin/tsx scripts/uptime-check.ts         (env: deploy/wc-uptime.env.example)
-// Checks api /health, /health/deep (DB, LiveKit, outbox, disk, host video of live webinars), the LiveKit URL
+// Checks api /health, /health/deep (DB, LiveKit, outbox, recordings, disk, host video of live webinars), the LiveKit URL
 // and a STUN binding on udp 3478. A check alerts after WC_UPTIME_FAIL_AFTER (2) failures in a row and again when it
 // recovers; a new "down" alert at most once per 15 minutes per check. Alerts: mail via Resend to WC_ALERT_EMAIL
 // and/or a POST to WC_ALERT_WEBHOOK (ntfy: plain text; Slack incoming webhook: {text}). State: WC_UPTIME_STATE.
@@ -88,8 +88,8 @@ export async function probes(env: Env): Promise<Result[]> {
       // One check per part, so "LiveKit down" and "mail failing" alert and recover on their own.
       for (const [k, v] of Object.entries(body.checks as Record<string, { ok: boolean; error?: string }>)) {
         const { ok, error, ...rest } = v;
-        // Failed mails stay failed: alert at once (no second run needed) and recover when the 24 h window passes.
-        out.push({ name: `deep.${k}`, ok, detail: error ?? JSON.stringify(rest), failAfter: k === 'outbox' ? 1 : undefined });
+        // Failed mails and recordings stay failed: alert at once (no second run needed) and recover when the 24 h window passes.
+        out.push({ name: `deep.${k}`, ok, detail: error ?? JSON.stringify(rest), failAfter: k === 'outbox' || k === 'recordings' ? 1 : undefined });
       }
       for (const w of (body.live ?? []) as { id: string; title: string; ok: boolean; host_track_missing_s: number | null; paused_at: string | null }[]) {
         // host_track_missing_s is already > 60 s when this fails: alert on the first run.

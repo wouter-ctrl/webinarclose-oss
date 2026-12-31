@@ -22,8 +22,8 @@ info:
     same mode) with the same method, path and body; anyone else gets 409 `idempotency_conflict`. Stored for
     24 hours: 2xx answers and 4xx answers that do not depend on the moment. Not stored, so a retry with the same
     key runs again: 5xx, 402, 408, 409, 423, 425 and 429, and dry runs. Credentials are never stored: a replay of
-    POST /v1/keys, POST /v1/webhooks or POST /v1/webinars/{id}/join answers `api_key`, `secret` or `token` as
-    null and lists them in `redacted_on_replay`. A dry run answers those fields as `dry_run_placeholder`.
+    POST /v1/keys, POST /v1/webhooks, POST /v1/webinars/{id}/join or POST /v1/webinars/{id}/presenters
+    answers `api_key`, `secret`, `token` or `url` as null and lists them in `redacted_on_replay`. A dry run answers those fields as `dry_run_placeholder`.
 
     Data protection: the tenant (you) is the controller of attendee data, Webinarclose is the processor.
     Erase one registration (DELETE /v1/registrations/{id}), one person across all webinars
@@ -212,6 +212,89 @@ paths:
         '400': { $ref: '#/components/responses/Invalid' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/webinars/{id}/presenters:
+    parameters: [{ $ref: '#/components/parameters/WebinarId' }]
+    get:
+      operationId: listPresenterLinks
+      summary: List the active presenter links of a webinar
+      responses:
+        '200':
+          description: Active links; the link itself is only returned at creation
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [presenters]
+                properties:
+                  presenters:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name, created_at]
+                      properties:
+                        id: { type: string, format: uuid }
+                        name: { type: string }
+                        created_at: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Webinar not found }
+    post:
+      operationId: createPresenterLink
+      summary: Create a studio link for an extra presenter (at most 2 per webinar)
+      description: |
+        Whoever opens `url` can present in this webinar only (camera, microphone, screen), without an account,
+        until the link is revoked or the webinar ends. Not available to OAuth connections.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80 }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, name, created_at, url]
+                properties:
+                  id: { type: string, format: uuid }
+                  name: { type: string }
+                  created_at: { type: string, format: date-time }
+                  url: { type: [string, 'null'], description: 'Studio link, shown once; null on an Idempotency-Key replay, dry_run_placeholder in a dry run' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '403': { description: OAuth connection (oauth_not_allowed) or insufficient scope }
+        '404': { description: Webinar not found }
+        '409': { description: presenter_limit or webinar_ended }
+
+  /v1/webinars/{id}/presenters/{pid}:
+    parameters:
+      - { $ref: '#/components/parameters/WebinarId' }
+      - { name: pid, in: path, required: true, schema: { type: string, format: uuid } }
+    delete:
+      operationId: revokePresenterLink
+      summary: Revoke a presenter link and remove that presenter from the room
+      responses:
+        '200':
+          description: Revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, revoked]
+                properties:
+                  id: { type: string, format: uuid }
+                  revoked: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/BillingInactive' }
+        '404': { description: Presenter link not found }
 
   /v1/webinars/{id}/join:
     parameters: [{ $ref: '#/components/parameters/WebinarId' }]
@@ -1735,6 +1818,15 @@ paths:
         (8 attempts). After 20 failed deliveries in a row the webhook is disabled. The payload is built when it is
         sent, so an erased registration is never delivered afterwards.
 
+        `attendee.summary` sends one POST per registrant when the webinar ends (built from the `webinar.ended` event):
+        email, name, first_name, last_name, webinar_id, webinar_title, attended (yes/no), minutes_watched, watch_pct,
+        clicked_cta (yes/no), cta_clicks, heat (hot, warm, cold or no_show: the call-list tier, no_show when the person
+        never joined), tag (webinar-hot, webinar-warm, webinar-cold or webinar-no-show), score, reasons,
+        registration_source and utm_source/medium/campaign/term/content. Phone numbers are not stored, so not sent.
+        With `format: ghl` (GoHighLevel Inbound Webhook, events must be exactly `[attendee.summary]`) the body is that
+        object flat, plus `event` and `event_id` (`evt_<event>_<registration>`); with `standard` it is the usual
+        envelope with the object in `data`.
+
         `url` must be https on a public host name: IP addresses, localhost and internal names are refused, and the
         host must not resolve to a private address when sent (self-hosters can allow private targets with
         WC_WEBHOOKS_ALLOW_PRIVATE=1). The answer contains `secret` (whsec_...) exactly once (an Idempotency-Key
@@ -2716,7 +2808,11 @@ components:
     # >>> wp4 schemas
     WebhookEvent:
       type: string
-      enum: [registration.created, webinar.live, webinar.ended, cta.clicked, chat.message, poll.answered, followup.sent]
+      enum: [registration.created, webinar.live, webinar.ended, cta.clicked, chat.message, poll.answered, followup.sent, attendee.summary]
+    WebhookFormat:
+      type: string
+      enum: [standard, ghl]
+      description: 'standard: envelope with data. ghl: one flat JSON object for a GoHighLevel Inbound Webhook (only with events [attendee.summary])'
     WebhookCreate:
       type: object
       additionalProperties: false
@@ -2725,13 +2821,15 @@ components:
         url: { type: string, maxLength: 500, examples: ['https://hooks.example.com/webinarclose'] }
         events: { type: array, minItems: 1, uniqueItems: true, items: { $ref: '#/components/schemas/WebhookEvent' } }
         description: { type: string, maxLength: 200 }
+        format: { $ref: '#/components/schemas/WebhookFormat' }
     Webhook:
       type: object
-      required: [id, url, events, description, active, disabled_at, consecutive_failures, created_at]
+      required: [id, url, events, format, description, active, disabled_at, consecutive_failures, created_at]
       properties:
         id: { type: string, format: uuid }
         url: { type: string }
         events: { type: array, items: { $ref: '#/components/schemas/WebhookEvent' } }
+        format: { $ref: '#/components/schemas/WebhookFormat' }
         description: { type: [string, 'null'] }
         active: { type: boolean }
         disabled_at: { type: [string, 'null'], format: date-time, description: Set when 20 deliveries in a row failed; nothing is sent any more }
@@ -2747,11 +2845,12 @@ components:
             recent_deliveries: { type: array, maxItems: 10, items: { $ref: '#/components/schemas/WebhookDelivery' } }
     WebhookDelivery:
       type: object
-      required: [id, event_id, event_type, status, attempts, next_attempt_at, last_status, last_error, delivered_at, created_at]
+      required: [id, event_id, event_type, registration_id, status, attempts, next_attempt_at, last_status, last_error, delivered_at, created_at]
       properties:
         id: { type: string, description: Delivery id, also sent as the Webinarclose-Delivery header }
         event_id: { type: string, description: 'The event; its payload id is evt_<event_id>' }
         event_type: { $ref: '#/components/schemas/WebhookEvent' }
+        registration_id: { type: [string, 'null'], format: uuid, description: 'attendee.summary only: the registrant this delivery is about (payload id evt_<event_id>_<registration_id>)' }
         status: { type: string, enum: [pending, delivered, failed] }
         attempts: { type: integer, maximum: 8 }
         next_attempt_at: { type: [string, 'null'], format: date-time, description: Next try while pending }

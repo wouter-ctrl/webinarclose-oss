@@ -5,13 +5,20 @@ import { describe, expect, it } from 'vitest';
 // Runs public/assets/player.js against a fake DOM and a fake livekit-client, so its reactions to
 // LiveKit events are checked without a browser. scripts/chaos-local.ts covers the same paths for real.
 const SRC = readFileSync('public/assets/player.js', 'utf8');
-const RoomEvent = { TrackSubscribed: 'ts', TrackUnsubscribed: 'tu', Reconnecting: 'rcing', Reconnected: 'rced', Disconnected: 'dc', ParticipantConnected: 'pc', ParticipantDisconnected: 'pd' };
+const RoomEvent = { TrackSubscribed: 'ts', TrackUnsubscribed: 'tu', Reconnecting: 'rcing', Reconnected: 'rced', Disconnected: 'dc', ParticipantConnected: 'pc', ParticipantDisconnected: 'pd', ActiveSpeakersChanged: 'as', TrackMuted: 'tm', TrackUnmuted: 'tum' };
 const DisconnectReason = { CLIENT_INITIATED: 1, DUPLICATE_IDENTITY: 2, ROOM_DELETED: 5 };
 
 function load({ connect = Promise.resolve(), play = Promise.resolve() }: { connect?: Promise<void>; play?: Promise<void> } = {}) {
   const handlers: Record<string, (...a: unknown[]) => void> = {};
   const remote = new Map<string, { identity: string }>();
   const timers: number[] = [];
+  const pending = new Map<number, () => void>(); // the speaker hold timer: tests fire it by hand
+  let timerId = 0;
+  /** An element livekit makes for a track (a row camera or a presenter's audio). */
+  const made = () => { const e = { name: `el${++timerId}`, muted: true, removed: false, play: () => Promise.resolve(), remove() { e.removed = true; } }; return e; };
+  type Made = ReturnType<typeof made>;
+  const audios: Made[] = [], tiles: Made[] = [];
+  const row = { hidden: true, appendChild: (e: Made) => { tiles.push(e); } };
   let reloads = 0, clicks: (() => void) | undefined;
   const st = { textContent: 'Connecting...', hidden: false };
   const btn = { textContent: 'Tap to unmute', hidden: true, addEventListener: (_: string, f: () => void) => { clicks = f; } };
@@ -20,6 +27,7 @@ function load({ connect = Promise.resolve(), play = Promise.resolve() }: { conne
   const el = {
     dataset: { url: 'wss://lk', token: 't', novideo: 'NOVIDEO', error: 'ERROR', reconnecting: 'RECONNECTING', away: 'AWAY', elsewhere: 'ELSEWHERE', here: 'HERE' },
     querySelector: (q: string) => ({ 'video:not(.pip)': video, 'video.pip': pip, '.unmute': btn, '.st': st } as Record<string, unknown>)[q],
+    appendChild: (e: Made) => { audios.push(e); },
   };
   class Room {
     remoteParticipants = remote;
@@ -28,17 +36,33 @@ function load({ connect = Promise.resolve(), play = Promise.resolve() }: { conne
     startAudio() { return Promise.resolve(); }
   }
   runInNewContext(SRC, {
-    document: { getElementById: (id: string) => (id === 'player' ? el : null) }, // no chat panel here
+    document: { getElementById: (id: string) => ({ player: el, 'player-row': row } as Record<string, unknown>)[id] ?? null }, // no chat panel here
     window: { LivekitClient: { Room, RoomEvent, Track: { Kind: { Video: 'video', Audio: 'audio' }, Source: { Camera: 'camera', ScreenShare: 'screen_share' } }, DisconnectReason } },
     location: { reload: () => { reloads++; } },
-    setTimeout: (f: () => void, ms: number) => { timers.push(ms); f(); },
+    setTimeout: (f: () => void, ms: number) => {
+      if (ms === 1500) { pending.set(++timerId, f); return timerId; }
+      timers.push(ms); f();
+    },
+    clearTimeout: (id: number) => { pending.delete(id); },
   });
   /** A fake remote track; `on` is the element it is attached to (by name). */
   const track = (kind: string, source = 'camera') => {
-    const t = { kind, source, on: '' as string, attach(e: { name: string }) { t.on = e.name; }, detach(e?: { name: string }) { if (!e || e.name === t.on) t.on = ''; } };
+    const t = {
+      kind, source, on: '' as string,
+      attach(e?: { name: string }) { const to = e ?? made(); t.on = to.name; return to; },
+      detach(e?: { name: string }) { if (!e || e.name === t.on) t.on = ''; return []; },
+    };
     return t;
   };
-  return { handlers, remote, st, btn, pip, timers, reloads: () => reloads, click: () => clicks!(), track };
+  /** A presenter's camera (or screen), subscribed. */
+  const publish = (identity: string, kind = 'video', source = 'camera', isMuted = false) => {
+    const t = track(kind, source);
+    handlers[RoomEvent.TrackSubscribed]!(t, { isMuted }, { identity });
+    return t;
+  };
+  const speak = (...ids: string[]) => handlers[RoomEvent.ActiveSpeakersChanged]!(ids.map((identity) => ({ identity })));
+  const holdEnds = () => { const fs = [...pending.values()]; pending.clear(); fs.forEach((f) => f()); };
+  return { handlers, remote, st, btn, pip, row, audios, tiles, publish, speak, holdEnds, holding: () => pending.size, timers, reloads: () => reloads, click: () => clicks!(), track };
 }
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
@@ -126,6 +150,73 @@ describe('viewer player (public/assets/player.js)', () => {
     p.handlers[RoomEvent.ParticipantConnected]!({ identity: 'host:3' });
     expect(p.st.hidden).toBe(true);
     expect(p.reloads()).toBe(0);
+  });
+});
+
+describe('viewer player with 2 or 3 presenters', () => {
+  it('no share: one camera big, the others in the row; a new speaker takes over only after holding', async () => {
+    const p = load();
+    await tick();
+    const a = p.publish('host:a');
+    expect([a.on, p.row.hidden]).toEqual(['main', true]); // one presenter: as before
+    const b = p.publish('host:b'), c = p.publish('host:c');
+    expect([a.on, p.row.hidden, p.tiles.length]).toEqual(['main', false, 2]);
+    p.speak('host:b');
+    expect([b.on === 'main', p.holding()]).toEqual([false, 1]);
+    p.speak(); // a short cough: back to silence before the hold ran out
+    expect(p.holding()).toBe(0);
+    p.speak('host:b');
+    p.holdEnds();
+    expect([b.on, a.on === 'main', c.on === 'main']).toEqual(['main', false, false]);
+    p.speak(); // silence keeps the current speaker
+    p.holdEnds();
+    expect(b.on).toBe('main');
+    p.handlers[RoomEvent.TrackUnsubscribed]!(b);
+    expect(a.on).toBe('main');
+  });
+
+  it('share: screen big, the active speaker in the pip (else the sharer), the newest share wins', async () => {
+    const p = load();
+    await tick();
+    const a = p.publish('host:a'), b = p.publish('host:b');
+    const first = p.publish('host:b', 'video', 'screen_share');
+    expect([first.on, b.on, a.on, p.pip.hidden, p.row.hidden]).toEqual(['main', 'pip', '', false, true]);
+    p.speak('host:a');
+    p.holdEnds();
+    expect([first.on, a.on, b.on]).toEqual(['main', 'pip', '']);
+    const second = p.publish('host:a', 'video', 'screen_share');
+    expect([second.on, first.on]).toEqual(['main', '']);
+    p.handlers[RoomEvent.TrackUnsubscribed]!(second);
+    expect(first.on).toBe('main');
+  });
+
+  it('camera off: no black tile; the big picture goes to the next presenter with video, audio stays', async () => {
+    const p = load();
+    await tick();
+    const a = p.publish('host:a'), b = p.publish('host:b', 'video', 'camera', true); // b joins with the camera off
+    expect([a.on, b.on, p.row.hidden]).toEqual(['main', '', true]);
+    p.handlers[RoomEvent.TrackUnmuted]!({ track: b });
+    expect([p.row.hidden, p.tiles.length]).toEqual([false, 1]);
+    p.publish('host:a', 'audio', 'mic');
+    p.handlers[RoomEvent.TrackMuted]!({ track: a }); // the big one turns the camera off
+    expect([a.on, b.on, p.row.hidden, p.audios.map((x) => x.removed)]).toEqual(['', 'main', true, [false]]);
+    p.speak('host:a'); // talking without a camera: nothing to switch to
+    expect([p.holding(), b.on]).toEqual([0, 'main']);
+    p.handlers[RoomEvent.TrackUnmuted]!({ track: a });
+    expect([a.on, b.on === 'main', p.row.hidden]).toEqual(['main', false, false]);
+  });
+
+  it('every presenter has their own audio element; one tap unmutes all, also a late one', async () => {
+    const p = load();
+    await tick();
+    p.publish('host:a', 'audio', 'mic');
+    const b = p.publish('host:b', 'audio', 'mic');
+    expect([p.audios.map((x) => x.muted), p.btn.hidden]).toEqual([[true, true], false]);
+    p.click();
+    p.publish('host:c', 'audio', 'mic');
+    expect([p.audios.map((x) => x.muted), p.btn.hidden]).toEqual([[false, false, false], true]);
+    p.handlers[RoomEvent.TrackUnsubscribed]!(b);
+    expect(p.audios.map((x) => x.removed)).toEqual([false, true, false]);
   });
 });
 

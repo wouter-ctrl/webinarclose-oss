@@ -75,6 +75,35 @@ export async function loadSignals(sql: Sql, tenantId: string, w: Webinar, now: D
   }));
 }
 
+/** GHL-ready heat: the call-list tier (scoreLead, same rules), or no_show when the person never joined. */
+export type Heat = Tier | 'no_show';
+
+/**
+ * The attendee.summary webhook body for one registration, flat (one level, strings and numbers), scored with the call
+ * list's own scoreLead. Null when the registration is gone (erased). Phone is not stored, so it is not sent.
+ */
+export async function attendeeSummary(sql: Sql, tenantId: string, webinarId: string, registrationId: string, now: Date) {
+  const [w] = await sql<Webinar[]>`select * from webinars where id = ${webinarId} and tenant_id = ${tenantId}`;
+  if (!w) return null;
+  const [s] = await loadSignals(sql, tenantId, w, now, registrationId);
+  const [r] = await sql<{ source: string; created_at: Date }[]>`select source, created_at from registrations where id = ${registrationId}`;
+  if (!s || !r) return null;
+  const lead = scoreLead(s, langOf(undefined, w)!);
+  const heat: Heat = lead.signals.attended ? lead.tier : 'no_show';
+  const [first = '', ...rest] = s.name.trim().split(/\s+/);
+  return {
+    email: s.email, name: s.name, first_name: first, last_name: rest.join(' '),
+    registration_id: s.registration_id, registered_at: r.created_at.toISOString(),
+    webinar_id: w.id, webinar_title: w.title,
+    attended: lead.signals.attended ? 'yes' : 'no', minutes_watched: Math.round(s.watch_s / 60), watch_pct: lead.signals.watch_pct,
+    clicked_cta: lead.signals.cta_clicks > 0 ? 'yes' : 'no', cta_clicks: lead.signals.cta_clicks,
+    heat, tag: `webinar-${heat.replace('_', '-')}`, score: lead.score, reasons: lead.reasons.map((x) => x.text).join('; '),
+    registration_source: r.source,
+    utm_source: s.utm.source ?? '', utm_medium: s.utm.medium ?? '', utm_campaign: s.utm.campaign ?? '',
+    utm_term: s.utm.term ?? '', utm_content: s.utm.content ?? '',
+  };
+}
+
 export function registerFollowups(app: Hono<Env>, ctx: AgenticCtx): void {
   const { sql, now } = ctx;
   const draftCols = () => sql`d.id, d.registration_id, d.webinar_id, d.subject, d.body, d.status, d.skip_reason, d.drafted_by,

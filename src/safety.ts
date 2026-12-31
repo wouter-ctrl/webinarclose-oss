@@ -30,12 +30,13 @@ const IDEMPOTENCY_KEY = /^[\x21-\x7e]{1,255}$/;
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
 /** Routes an OAuth access token may never call: they mint credentials or outbound feeds that outlive the grant. */
-export const OAUTH_DENIED = new Set(['POST /v1/keys', 'POST /v1/webhooks']);
+export const OAUTH_DENIED = new Set(['POST /v1/keys', 'POST /v1/webhooks', 'POST /v1/webinars/:id/presenters']);
 /** Response fields that are credentials, per route: never stored for a replay, never real in a dry run. */
 export const CREDENTIAL_FIELDS: Record<string, readonly string[]> = {
   'POST /v1/keys': ['api_key'],
   'POST /v1/webhooks': ['secret'],
   'POST /v1/webinars/:id/join': ['token'],
+  'POST /v1/webinars/:id/presenters': ['url'], // carries the studio token
   'POST /v1/webinars/:id/recordings/upload': ['upload'], // a presigned PUT to the bucket
 };
 export const DRY_RUN_PLACEHOLDER = 'dry_run_placeholder';

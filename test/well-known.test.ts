@@ -68,6 +68,7 @@ describe('draft MCP server card', () => {
     expect(create._meta).toMatchObject({ group: 'Webinars', scope: 'write', rest: 'POST /v1/webinars' });
     const list = body.tools.find((t: { name: string }) => t.name === 'list_webinars');
     expect(list.annotations).toMatchObject({ readOnlyHint: true });
+    expect(create.annotations).toEqual({ title: 'Create webinar', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
   });
 });
 

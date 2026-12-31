@@ -64,6 +64,7 @@ export const registrantTools: ToolDef[] = [
       + 'New registrations get a confirmation mail and reminders unless notify is false or mails are off for the webinar.',
     scope: 'write',
     kind: 'write',
+    openWorld: true,
     idempotent: true,
     rest: 'POST /v1/webinars/:id/registrations',
     params: { id: 'webinar_id' },
@@ -83,6 +84,7 @@ export const registrantTools: ToolDef[] = [
       + 'Only created rows get mails. Tip: run with dry_run: true first to see the per-row result.',
     scope: 'write',
     kind: 'write',
+    openWorld: true,
     rest: 'POST /v1/webinars/:id/registrations/import',
     params: { id: 'webinar_id' },
     inputSchema: {
@@ -113,6 +115,7 @@ export const registrantTools: ToolDef[] = [
       + 'Cannot be undone. Requires confirm: true.',
     scope: 'write',
     kind: 'write',
+    idempotent: true,
     destructive: true,
     rest: 'DELETE /v1/registrations/:id',
     params: { id: 'registration_id' },
@@ -135,6 +138,7 @@ export const registrantTools: ToolDef[] = [
       + 'Cannot be undone. Requires confirm: true.',
     scope: 'write',
     kind: 'write',
+    idempotent: true,
     destructive: true,
     rest: 'POST /v1/contacts/erase',
     inputSchema: {

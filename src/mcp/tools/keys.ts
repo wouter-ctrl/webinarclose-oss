@@ -46,6 +46,7 @@ export const keyTools: ToolDef[] = [
       + 'Requires confirm: true.',
     scope: 'admin',
     kind: 'write',
+    idempotent: true,
     destructive: true,
     rest: 'DELETE /v1/keys/:id',
     params: { id: 'key_id' },

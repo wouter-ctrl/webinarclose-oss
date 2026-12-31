@@ -26,6 +26,8 @@ function stripeConfig(): StripeConfig | undefined {
     // Its net price in cents (approved 2026-11-30: EUR 9 per month excl. VAT), only for the money-back guard (plans.ts planRefund).
     agentAddonCents: Number(process.env.STRIPE_AGENT_ADDON_CENTS) || (process.env.STRIPE_PRICE_AGENT_ADDON ? DEFAULT_AGENT_ADDON_CENTS : undefined),
     automaticTax: process.env.STRIPE_AUTOMATIC_TAX === 'on',
+    // Off by default: on asks Checkout for promotions consent and mails one recovery link after an abandoned checkout.
+    checkoutRecovery: process.env.WC_CHECKOUT_RECOVERY === 'on',
     publicUrl: need('WC_PUBLIC_URL').replace(/\/$/, ''),
   };
 }
@@ -82,6 +84,7 @@ export const loadConfig = (): Config => ({
   publicUrl: process.env.WC_PUBLIC_URL?.replace(/\/$/, '') || undefined,
   trustProxy: process.env.WC_TRUST_PROXY === '1',
   remoteMcp: process.env.WC_REMOTE_MCP === '1',
+  oauthSignup: process.env.WC_OAUTH_SIGNUP === 'on',
   resendWebhookSecret: process.env.RESEND_WEBHOOK_SECRET || undefined,
   supportForwardTo: process.env.WC_SUPPORT_FORWARD_TO?.trim() || undefined,
   publicDailyCap: Number(process.env.WC_PUBLIC_REG_DAILY_CAP) || undefined,

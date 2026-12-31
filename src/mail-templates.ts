@@ -342,3 +342,49 @@ export function renderAccountMail(kind: AccountMailKind, lang: string | undefine
   const text = [subject, '', intro, '', `${button}: ${link}`, '', note, '', '--', t.footer].join('\n');
   return { subject, html: body, text };
 }
+
+// ---------- checkout recovery (WC_CHECKOUT_RECOVERY=on): one mail after an abandoned Stripe Checkout ----------
+// Sent only with the buyer's promotions opt-in from the Checkout consent box.
+
+export const CHECKOUT_RECOVERY_COPY = {
+  en: {
+    subject: 'Your Webinarclose checkout is still open',
+    intro: 'You started a Webinarclose {plan} subscription but did not finish the payment. Your choice is saved: the button below takes you back to the same checkout. It works for 30 days.',
+    button: 'Finish my checkout',
+    note: 'Questions first, or would a different plan fit better? Just reply to this email, a person reads it. Every plan has 14 days money back.',
+  },
+  nl: {
+    subject: 'Je bestelling bij Webinarclose staat nog open',
+    intro: 'Je begon aan een Webinarclose {plan}-abonnement maar rondde de betaling niet af. Je keuze is bewaard: met de knop hieronder ga je terug naar dezelfde checkout. Hij werkt 30 dagen.',
+    button: 'Bestelling afronden',
+    note: 'Eerst een vraag, of past een ander plan beter? Antwoord gewoon op deze mail, een mens leest hem. Elk plan heeft 14 dagen geld terug.',
+  },
+} as const;
+
+const PLAN_LABEL: Record<string, string> = { starter: 'Starter', pro: 'Pro', business: 'Business', scale: 'Scale' };
+
+/** The recovery mail. link is Stripe's after_expiration.recovery.url (https only, checked in billing.ts checkRecovery). */
+export function renderCheckoutRecoveryMail(lang: string | undefined, plan: string | null | undefined, link: string) {
+  const t = lang === 'nl' ? CHECKOUT_RECOVERY_COPY.nl : CHECKOUT_RECOVERY_COPY.en;
+  const intro = fill(t.intro, { plan: PLAN_LABEL[plan ?? ''] ?? 'Webinarclose' }).replace('Webinarclose Webinarclose', 'Webinarclose');
+  const footer = (lang === 'nl' ? ACCOUNT_MAIL_COPY.nl : ACCOUNT_MAIL_COPY.en).footer;
+  const body = html`<!doctype html>
+<html lang="${lang === 'nl' ? 'nl' : 'en'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light"><title>${t.subject}</title></head>
+<body style="margin:0;padding:0;background:${C.milk};color:${C.aubergine};font:16px/1.55 -apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${C.milk}"><tr><td align="center" style="padding:24px 16px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:16px;overflow:hidden">
+<tr><td style="background:${C.aubergine};color:${C.milk};padding:24px"><p style="margin:0;font-size:20px;font-weight:700;color:${C.milk}">webinarclose</p></td></tr>
+<tr><td style="padding:24px">
+<h1 style="margin:0 0 16px;font-size:22px;line-height:1.3">${t.subject}</h1>
+<p style="margin:0 0 16px">${intro}</p>
+<table role="presentation" cellpadding="0" cellspacing="0" style="margin:8px 0 16px"><tr><td style="background:${C.butter};border-radius:999px">
+<a href="${link}" style="display:inline-block;padding:14px 24px;color:${C.aubergine};font-weight:700;text-decoration:none">${t.button}</a>
+</td></tr></table>
+<p style="margin:0 0 16px;font-size:14px;color:${C.muted}">${t.note}</p>
+</td></tr></table>
+<p style="max-width:560px;margin:16px auto 0;font-size:13px;color:${C.muted}">${footer}</p>
+</td></tr></table>
+</body></html>`.s;
+  const text = [t.subject, '', intro, '', `${t.button}: ${link}`, '', t.note, '', '--', footer].join('\n');
+  return { subject: t.subject, html: body, text };
+}

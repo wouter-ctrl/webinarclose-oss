@@ -69,6 +69,18 @@ export function takeOAuthReturn(c: Context): string | undefined {
   return v.length <= 4000 && /^\/oauth\/authorize\?[\x21-\x7e]*$/.test(v) && !v.includes('\\') ? v : undefined;
 }
 
+/**
+ * Signup source for a visitor who came from the MCP connect page: 'mcp:<host>' for a known client, else 'mcp:other'.
+ * Only our own list ends up in Stripe and events, never the text a client registered. Does not clear the cookie.
+ */
+export function oauthSignupSource(c: Context): string | undefined {
+  const v = getCookie(c, OAUTH_RETURN_COOKIE);
+  if (!v?.startsWith('/oauth/authorize?')) return undefined;
+  const redirect = new URLSearchParams(v.slice(v.indexOf('?'))).get('redirect_uri') ?? '';
+  const host = URL.canParse(redirect) ? new URL(redirect).hostname : '';
+  return `mcp:${KNOWN_REDIRECT_HOSTS.has(host) ? host : 'other'}`;
+}
+
 type Q = Sql | TransactionSql; // works inside sql.begin() too
 
 type ClientRow = {
@@ -183,7 +195,7 @@ export function registerOAuth(app: Hono<Env>, ctx: AgenticCtx): void {
   };
   const loginFirst = (c: Context, req: AuthReq, returnTo: string) => {
     if (returnTo.length <= 4000) setCookie(c, OAUTH_RETURN_COOKIE, returnTo, { httpOnly: true, secure: true, sameSite: 'Lax', path: '/', maxAge: RETURN_TTL_S });
-    return sendOAuthPage(c, cfg.livekitUrl, loginFirstPage(nav(c), oauthCopyFor(langOf(c)), req.client.name));
+    return sendOAuthPage(c, cfg.livekitUrl, loginFirstPage(nav(c), oauthCopyFor(langOf(c)), req.client.name, !!cfg.oauthSignup && !!cfg.stripe));
   };
   // Sessions are admin (PLAN.md 0.9): the choice is capped at what the client asked for.
   const allowedScopes = (req: AuthReq) => SCOPES.filter((s) => scopeAtLeast(req.requested, s));

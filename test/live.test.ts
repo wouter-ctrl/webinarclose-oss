@@ -223,6 +223,19 @@ describe('GET /health/deep', () => {
   });
 });
 
+describe('GET /health/deep recordings', () => {
+  it('fails on a recording that failed in the last 24 h, not on an older one', async () => {
+    const w = await webinar();
+    const deep = async () => (await call('GET', '/health/deep', undefined, 'hc_secret')).json.checks.recordings;
+    expect(await deep()).toEqual({ ok: true, failed_24h: 0 });
+    const [rec] = await sql<{ id: string }[]>`insert into recordings (tenant_id, webinar_id, source, status, error, created_at)
+      values (${tenantId}, ${w.id}, 'egress', 'failed', ${'no cpu '.repeat(50)}, ${clock}) returning id`;
+    expect(await deep()).toEqual({ ok: false, failed_24h: 1, newest_id: rec!.id, newest_error: 'no cpu '.repeat(50).slice(0, 200) });
+    later(25 * 3_600_000);
+    expect(await deep()).toEqual({ ok: true, failed_24h: 0 });
+  });
+});
+
 describe('local LiveKit', () => {
   it('listParticipants of a room that does not exist is an empty list (monitorLive: "no host")', async () => {
     const real = new RoomServiceClient(base.livekitUrl, base.livekitApiKey, base.livekitApiSecret);

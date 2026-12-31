@@ -28,6 +28,7 @@
   const showPip = (on) => { pip.hidden = !on; pip.style.display = on ? '' : 'none'; };
   const room = new Room({ adaptiveStream: false, dynacast: true });
   let cam = null, mic = null, screen = null;
+  let shared = false, takenBy = ''; // my screen share is published; who took over from me
   let live = false, connecting = false, ending = false, pendingCamId = '';
   let audioCtx = null, meterSrc = null, raf = 0;
 
@@ -185,7 +186,9 @@
       screen = tracks.find((x) => x.kind === Track.Kind.Video) || null;
       tracks.filter((x) => x !== screen).forEach((x) => x.stop());
       if (!screen) return;
+      takenBy = '';
       await room.localParticipant.publishTrack(screen, { source: Track.Source.ScreenShare });
+      shared = true;
       if (cam) { cam.detach(main); cam.attach(pip); }
       screen.attach(main);
       showPip(!!cam && !cam.isMuted);
@@ -199,6 +202,7 @@
 
   function restoreCamera() {
     if (screen) { screen.detach(); screen = null; }
+    shared = false;
     showPip(false);
     if (cam) { cam.detach(pip); cam.attach(main); }
     setPressed(btn.screen, false, T.share_screen);
@@ -206,6 +210,44 @@
   // Fires for our own stop and for the browser's "Stop sharing" bar (livekit unpublishes an ended screen track).
   room.on(RoomEvent.LocalTrackUnpublished, (pub) => {
     if (pub.source === Track.Source.ScreenShare || (screen && pub.track === screen)) restoreCamera();
+  });
+
+  // ---------- other presenters ----------
+  // Hear and see them. One screen share at a time: a share that starts after mine stops mine, so every viewer
+  // (late joiners too) sees the same one.
+
+  const others = $('[data-others]'), shareNote = $('[data-share-note]');
+  const sharers = new Map(); // remote screen track -> presenter name
+  const tiles = new Map(); // remote track -> its element: track.detach() can come back empty once livekit detached it
+  const noteShare = () => {
+    if (!shareNote) return;
+    const name = [...sharers.values()].at(-1);
+    shareNote.hidden = !sharers.size;
+    const text = name === takenBy ? T.pres_taken : T.pres_sharing;
+    shareNote.textContent = sharers.size ? (text || '{name}').replace('{name}', () => name) : '';
+  };
+  // TrackPublished only fires for publications made after I joined; `shared` keeps a share that was already there
+  // when I started (or while mine was going up) from stopping me.
+  // shortcut: two shares started within the same second can both stop (or both stay), rare; upgrade with a server-side arbiter if it happens.
+  room.on(RoomEvent.TrackPublished, (publication, p) => {
+    if (!shared || publication.source !== Track.Source.ScreenShare || p.identity.indexOf('host:') !== 0) return;
+    shared = false;
+    takenBy = p.name || '';
+    room.localParticipant.unpublishTrack(screen, true).catch(() => {}); // the camera comes back in LocalTrackUnpublished
+  });
+  room.on(RoomEvent.TrackSubscribed, (track, _publication, p) => {
+    if (!others || !p || p.identity.indexOf('host:') !== 0) return;
+    const media = track.attach();
+    media.title = p.name || '';
+    others.appendChild(media);
+    tiles.set(track, media);
+    if (track.source === Track.Source.ScreenShare) { sharers.set(track, p.name || ''); noteShare(); }
+  });
+  room.on(RoomEvent.TrackUnsubscribed, (track) => {
+    track.detach().forEach((media) => media.remove());
+    tiles.get(track)?.remove();
+    tiles.delete(track);
+    if (sharers.delete(track)) noteShare();
   });
 
   // ---------- viewers ----------
@@ -324,6 +366,7 @@
       // After a dropped connection livekit has stopped the old tracks: take fresh ones with the same devices.
       if (trackDead(cam) && trackDead(mic)) await createTracks();
       await room.connect(d.url, d.token);
+      room.startAudio().catch(() => {}); // still inside the Go live tap: other presenters can be heard
       if (mic) await room.localParticipant.publishTrack(mic, { source: Track.Source.Microphone });
       if (cam) {
         // A camera that is off has a stopped device: publish it live, then turn it off again.
@@ -351,11 +394,14 @@
 
   room.on(RoomEvent.Reconnecting, () => { if (!ending) say(T.conn_lost); });
   room.on(RoomEvent.Reconnected, () => { if (!ending) { say(T.live_now); countViewers(); } });
-  room.on(RoomEvent.Disconnected, () => {
+  room.on(RoomEvent.Disconnected, (reason) => {
     if (ending || connecting) return;
     if (screen) restoreCamera();
     setLiveUi(false);
-    say(T.conn_lost);
+    // Invite link: the owner ended the webinar or revoked the link, so there is nothing to go back to.
+    const gone = !btn.end && (reason === LK.DisconnectReason.ROOM_DELETED || reason === LK.DisconnectReason.PARTICIPANT_REMOVED);
+    if (gone) btn.live.disabled = true;
+    say(gone ? (reason === LK.DisconnectReason.PARTICIPANT_REMOVED ? T.pres_revoked : T.studio_ended) : T.conn_lost);
     countViewers();
     // livekit stops published tracks on disconnect: bring the preview back so the host can go live again.
     if (trackDead(cam) && trackDead(mic)) createTracks().catch(() => say(T.devices_denied));
@@ -386,7 +432,7 @@
   btn.mic.addEventListener('click', toggleMic);
   btn.cam.addEventListener('click', toggleCam);
   btn.screen.addEventListener('click', () => { if (live && canShare) toggleScreen(); });
-  btn.end.addEventListener('click', end);
+  if (btn.end) btn.end.addEventListener('click', end); // presenters on an invite link cannot end the webinar
   camSel.addEventListener('change', () => switchDevice(camSel));
   micSel.addEventListener('change', () => switchDevice(micSel));
   if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
