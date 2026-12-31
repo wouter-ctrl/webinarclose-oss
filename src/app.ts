@@ -28,6 +28,7 @@ import { PII_KEYS } from './retention.js';
 import { registerAgentic, type AgenticCtx } from './agentic.js';
 import type { AgentConfig } from './agent.js';
 import { registerAgentSafety } from './safety.js';
+import { kickPresenter, presenterRevoked, registerPresenters } from './presenters.js';
 import { dryRunEgress, dryRunFetch, dryRunRooms, dryRunSend, dryRunSql, dryRunStorage } from './dryrun.js';
 import {
   afterCreated, badCursor, cursorField, decodeCursor, encodeCursor, isKnownRegistration, lockApiRegistrations, parseQuery,
@@ -49,6 +50,7 @@ export interface Config {
   trustProxy?: boolean; // take the client IP from the last X-Forwarded-For hop (set behind our own proxy only)
   mail?: MailConfig; // Resend; without it mails queue up in mail_outbox but the worker does not run
   publicDailyCap?: number; // public registrations per webinar per 24 h, default 5,000
+  oauthSignup?: boolean; // WC_OAUTH_SIGNUP=on: the MCP login-first page offers signup, and a fresh claim returns to the consent screen
   remoteMcp?: boolean; // POST /mcp: Streamable HTTP MCP with a tenant key (WC_REMOTE_MCP=1), off by default
   maxConcurrentViewers?: number; // viewers on this server at once, over all webinars (WC_MAX_CONCURRENT_VIEWERS), default 750 (8 vCPU, 16 GB)
   planMaxViewers?: Record<Plan, number>; // max_viewers allowed per plan (WC_PLAN_MAX_VIEWERS), default PLAN_MAX_VIEWERS
@@ -62,7 +64,7 @@ export interface Config {
 /** Outbound dependencies, injectable so tests never touch the network. */
 export interface Deps {
   // sendData and listParticipants are optional so older mocks still fit; live routes answer 502 livekit_unavailable without them.
-  rooms?: Pick<RoomServiceClient, 'deleteRoom'> & Partial<Pick<RoomServiceClient, 'listRooms' | 'listParticipants' | 'sendData'>>;
+  rooms?: Pick<RoomServiceClient, 'deleteRoom'> & Partial<Pick<RoomServiceClient, 'listRooms' | 'listParticipants' | 'sendData' | 'removeParticipant'>>;
   stripe?: StripeClient;
   fetch?: typeof fetch; // outbound HTTP (webhook deliveries); tests inject a mock, never the network
   egress?: Egress;
@@ -162,6 +164,13 @@ const joinBody = z.discriminatedUnion('role', [
   z.object({ role: z.literal('viewer'), join_token: z.uuid() }).strict(),
 ]);
 
+/** Hosts publish camera, mic and screen; chat and notices are server-relayed like the viewers', so no data publishing. */
+export function mintHostToken(cfg: Config, room: string, identity: string, name: string) {
+  const at = new AccessToken(cfg.livekitApiKey, cfg.livekitApiSecret, { identity, name, ttl: TOKEN_TTL, metadata: JSON.stringify({ role: 'host' }) });
+  at.addGrant({ roomJoin: true, room, canPublish: true, canSubscribe: true, canPublishData: false });
+  return at.toJwt();
+}
+
 export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
   // Dry runs (?dry_run=true, src/dryrun.ts): queries go to a transaction that is always rolled back, outbound calls are no-ops.
   const sql = dryRunSql(baseSql);
@@ -205,6 +214,11 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
              count(*) filter (where status = 'failed')::int as failed_total,
              count(*) filter (where status = 'pending' and next_attempt_at < ${now}::timestamptz - interval '10 minutes')::int as backlog
       from mail_outbox`)[0]!);
+    // Ids and the egress/transcode error only, no tenant data. A refused egress start is a failed row too.
+    const recordings = await probe(async () => (await sql<{ failed_24h: number; newest_id: string; newest_error: string | null }[]>`
+      select count(*) over ()::int as failed_24h, id as newest_id, left(error, 200) as newest_error from recordings
+      where status = 'failed' and created_at > ${now}::timestamptz - interval '24 hours'
+      order by created_at desc limit 1`)[0] ?? { failed_24h: 0 });
     const disk = await probe(async () => { const f = await (deps.statfs ?? statfs)('/'); return { free_pct: Math.round((f.bavail / f.blocks) * 1000) / 10, free_gb: Math.round((f.bavail * f.bsize) / 1e8) / 10 }; });
     const live = await probe(() => sql<{ id: string; title: string; paused_at: Date | null; host_track_at: Date | null }[]>`
       select id, title, paused_at, host_track_at from webinars where status = 'live' order by starts_at`);
@@ -217,6 +231,7 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
       db: { ok: db.ok, ms: db.ms, error: db.error },
       livekit: { ok: livekit.ok, ms: livekit.ms, rooms: livekit.value, error: livekit.error },
       outbox: { ok: outbox.ok && outbox.value!.failed_24h === 0 && outbox.value!.backlog === 0, ...outbox.value, error: outbox.error },
+      recordings: { ok: recordings.ok && recordings.value!.failed_24h === 0, ...recordings.value, error: recordings.error },
       disk: { ok: disk.ok && disk.value!.free_pct >= 10, ...disk.value, error: disk.error },
     };
     const ok = Object.values(checks).every((x) => x.ok) && live.ok && webinars.every((w) => w.ok);
@@ -458,12 +473,9 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
     const room = roomName(tenantId, w.id);
 
     if (b.role === 'host') {
-      const at = new AccessToken(cfg.livekitApiKey, cfg.livekitApiSecret, {
-        identity: `host:${randomUUID()}`, name: b.name ?? 'Host', ttl: TOKEN_TTL, metadata: JSON.stringify({ role: 'host' }),
-      });
-      // Hosts publish camera, mic and screen; chat and notices are server-relayed like the viewers', so no data publishing.
-      at.addGrant({ roomJoin: true, room, canPublish: true, canSubscribe: true, canPublishData: false });
-      return c.json({ livekit_url: cfg.livekitUrl, token: await at.toJwt(), room, identity: at.identity, role: b.role });
+      const identity = `host:${randomUUID()}`;
+      const token = await mintHostToken(cfg, room, identity, b.name ?? 'Host');
+      return c.json({ livekit_url: cfg.livekitUrl, token, room, identity, role: b.role });
     } else {
       const [reg] = await sql<{ id: string; name: string }[]>`
         select id, name from registrations
@@ -510,6 +522,7 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
   });
 
   registerApiKeys(app, sql);
+  registerPresenters(app, sql, cfg, rooms);
   registerHostApp(app, sql, cfg, { ...deps, storage });
   registerBilling(app, sql, cfg, deps);
   // Same endpoint for received mail: Resend signs every event of an endpoint with one secret, so one verified route serves them all.
@@ -545,7 +558,7 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
 
     const viewerId = identity.startsWith('viewer:') ? identity.slice(7) : null;
 
-    let hostPublished = false;
+    let hostPublished = false, revokedHost = false;
     const duplicate = await sql.begin(async (tx) => {
       // `for share` orders this with an erasure (which locks the registration for update): either the erasure
       // waits and then scrubs the event stored here, or this sees the registration gone.
@@ -581,6 +594,8 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
           break;
         case 'participant_joined': {
           if (identity.startsWith('host:')) {
+            // A revoked presenter who rejoins with a still-valid token is removed again (below, outside the transaction).
+            if (await presenterRevoked(tx as unknown as Sql, identity)) { revokedHost = true; break; }
             await tx`update webinars set paused_at = null where id = ${webinarId} and status = 'live'`;
             break;
           }
@@ -611,6 +626,7 @@ export function createApp(baseSql: Sql, cfg: Config, deps: Deps = {}) {
       }
       return false;
     });
+    if (revokedHost) await kickPresenter(rooms, tenantId, webinarId, identity);
     // The host is on air: record (webinar.record, storage configured). The unique index makes a second start a no-op.
     // No recording (storage cost) for a tenant past the billing gate or marked for deletion.
     if (!duplicate && hostPublished && w.record && w.status !== 'ended' && storage && egress && !w.deletion_requested_at && billingOk(w, now())) {

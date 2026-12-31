@@ -3,6 +3,7 @@ import { SITE_URL, html, raw, resolveFields, chatPanel, formatDay, FIELD_TYPES, 
 import { fill } from './mail-templates.js';
 import { type HostCopy } from './host-copy.js';
 import { LIVEKIT_SCRIPT, SCRIPT_SOURCES } from './embed.js';
+import { MAX_PRESENTER_LINKS } from './presenters.js';
 
 // Server-rendered host app pages (/app) and the post-payment claim page. Mobile first, dark brand theme
 // (public/assets/app.css). Every value goes through the html`` tag, so it is escaped. No inline scripts:
@@ -387,7 +388,7 @@ function setupCard(n: Nav, w: ApiWebinar, s: Setup) {
 </section>`;
 }
 
-export function webinarPage(n: Nav, w: ApiWebinar, share: ShareInfo, maxViewers: number, rec: RecordingInfo = { state: 'none' }, setup?: Setup, agent?: H) {
+export function webinarPage(n: Nav, w: ApiWebinar, share: ShareInfo, maxViewers: number, rec: RecordingInfo = { state: 'none' }, setup?: Setup, agent?: H, presenters?: PresenterList) {
   const t = n.t;
   const ended = w.status === 'ended';
   const details = html`<section class="card grid2__main"><h2>${t.details}</h2>${webinarForm(n, w, maxViewers)}</section>`;
@@ -415,6 +416,7 @@ ${details}
 <div>
 <a class="btn btn--call btn--block" href="/app/webinars/${w.id}/studio">${t.go_studio}</a>
 ${setup ? setupCard(n, w, setup) : ''}
+${presenters ? presentersCard(n, w, presenters) : ''}
 ${agent ?? ''}
 ${shareCard}
 ${recordingBlock(n, w, rec, false)}
@@ -655,7 +657,22 @@ ${calls ? callListSection(n, w, calls) : ''}`;
 
 // ---------- studio ----------
 
-export function studioPage(n: Nav, w: ApiWebinar, join: { livekit_url: string; token: string } | undefined) {
+export interface PresenterList { list: { id: string; name: string }[]; link?: { name: string; url: string }; error?: string }
+function presentersCard(n: Nav, w: ApiWebinar, p: PresenterList) {
+  const t = n.t, base = `/app/webinars/${w.id}/presenters`;
+  return html`<section class="card" id="presenters"><h2>${t.pres_title}</h2>
+<p class="hint">${t.pres_hint}</p>
+${p.error ? html`<p class="alert" role="alert">${p.error}</p>` : ''}
+${p.link ? html`${copyBox('presenter-url', p.link.url, t, fill(t.pres_link, { name: p.link.name }))}<p class="hint">${t.pres_link_once}</p>` : ''}
+${p.list.map((x) => html`<form method="post" action="${base}/${x.id}/revoke"><input type="hidden" name="_csrf" value="${n.csrf}"><span>${x.name}</span> <button type="submit" class="btn btn--quiet">${t.pres_revoke}</button></form>`)}
+${p.list.length < MAX_PRESENTER_LINKS ? html`<form method="post" action="${base}"><input type="hidden" name="_csrf" value="${n.csrf}">
+<label for="presenter-name">${t.pres_name}</label><input id="presenter-name" name="name" type="text" required maxlength="80">
+<button type="submit" class="btn">${t.pres_add}</button></form>` : html`<p class="hint">${t.pres_full}</p>`}
+</section>`;
+}
+
+/** presenter: the name on an invite link. That page has no tabs, no notes from the assistant and no End button. */
+export function studioPage(n: Nav, w: ApiWebinar, join: { livekit_url: string; token: string } | undefined, presenter?: string) {
   const t = n.t;
   if (!join) {
     // No host token: "ended" only when the webinar really ended; any other failure is a connection error to retry.
@@ -667,12 +684,14 @@ export function studioPage(n: Nav, w: ApiWebinar, join: { livekit_url: string; t
   }
   const strings = Object.fromEntries((['allow_devices', 'devices_denied', 'go_live', 'going_live', 'live_now', 'not_live', 'mute', 'unmute', 'cam_off', 'cam_on',
     'share_screen', 'stop_share', 'viewers', 'end_confirm', 'studio_ended', 'conn_lost', 'conn_error', 'screen_unsupported',
-    'notice_warning', 'notice_from', 'status_live', 'status_off_air'] as const).map((k) => [k, t[k]]));
-  const main = html`${webinarHead(n, w, 'studio', true)}
+    'notice_warning', 'notice_from', 'status_live', 'status_off_air', 'pres_sharing', 'pres_taken', 'pres_revoked'] as const).map((k) => [k, t[k]]));
+  const main = html`${presenter === undefined ? webinarHead(n, w, 'studio', true) : html`<h1>${w.title}</h1><p class="muted">${fill(t.pres_as, { name: presenter })}</p>`}
 <div class="studio" id="studio" data-url="${join.livekit_url}" data-token="${join.token}" data-id="${w.id}" data-results="/app/webinars/${w.id}/results">
 <div class="studio__stage">
 <div class="stage"><video class="stage__main" autoplay muted playsinline></video><video class="stage__pip" autoplay muted playsinline hidden></video>
 <p class="stage__st" role="status">${t.not_live}</p></div>
+<div class="studio__others" data-others></div>
+<p class="hint" data-share-note role="status" hidden></p>
 <div class="devices">
 <button type="button" class="btn btn--call" data-act="allow">${t.allow_devices}</button>
 <label for="st-cam">${t.camera}</label><select id="st-cam" data-dev="videoinput" disabled></select>
@@ -688,7 +707,7 @@ export function studioPage(n: Nav, w: ApiWebinar, join: { livekit_url: string; t
 <span class="viewers" aria-live="polite" data-viewers>${fill(t.viewers, { n: '0' })}</span>
 </div>
 <p class="hint">${t.pip_hint}</p>
-<button type="button" class="btn btn--danger" data-act="end">${t.end}</button>
+${presenter === undefined ? html`<button type="button" class="btn btn--danger" data-act="end">${t.end}</button>` : ''}
 </div>
 <div class="studio__side">
 <section class="livestate" id="live-state" aria-label="${t.live_state}">
@@ -696,12 +715,12 @@ export function studioPage(n: Nav, w: ApiWebinar, join: { livekit_url: string; t
 <p class="chips"><span class="chip" data-chip="offer" hidden><span class="chip__k">${t.live_offer}</span> <span class="chip__v"></span></span><span class="chip" data-chip="poll" hidden><span class="chip__k">${t.live_poll}</span> <span class="chip__v"></span></span></p>
 <p class="muted livestate__none">${t.live_nothing}</p>
 </section>
-<section class="notices" id="notices" aria-labelledby="notices-h">
+${presenter === undefined ? html`<section class="notices" id="notices" aria-labelledby="notices-h">
 <h2 id="notices-h">${t.notices_title}</h2>
 <p class="hint">${t.notices_hint}</p>
 <p class="notices__empty muted">${t.notices_empty}</p>
 <ol class="notices__list" aria-live="polite" aria-relevant="additions"></ol>
-</section>
+</section>` : ''}
 ${chatPanel(t)}
 </div>
 </div>`;

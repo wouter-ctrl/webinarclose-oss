@@ -31,6 +31,7 @@ type ExportTable = { name: string; start: string[]; key?: string[]; cols?: strin
 const EXPORT_TABLES: ExportTable[] = [
   { name: 'api_keys', start: [ZERO_UUID], cols: ['id', 'mode', 'key_hint', 'label', 'scope', 'expires_at', 'oauth_client_id', 'created_at', 'last_used_at', 'revoked_at'] },
   { name: 'webinars', start: [ZERO_UUID] },
+  { name: 'presenter_links', start: [ZERO_UUID], cols: ['id', 'tenant_id', 'webinar_id', 'name', 'created_at', 'revoked_at'] },
   { name: 'registrations', start: [ZERO_UUID], cols: REG_COLS },
   { name: 'attendance', start: [ZERO_UUID] },
   { name: 'funnel_events', start: ['0'] },
@@ -72,7 +73,7 @@ const viewerIds = (ids: string[]) => ids.map((i) => `viewer:${i}`);
 
 /**
  * The person's agentic data, before their registrations are deleted. live_events (chat, poll answers, CTA clicks),
- * poll_answers, followup_drafts and, through live_events, webhook_deliveries go with the registration (on delete
+ * poll_answers, followup_drafts and webhook_deliveries (through live_events, or their own registration_id for attendee.summary) go with the registration (on delete
  * cascade); counted here. Two copies are not tied to the registration and are removed here: a pinned chat message
  * of theirs (text and name in webinars.live_state) and stored Idempotency-Key responses that hold their email or
  * registration id as a JSON value (a register_attendee replay holds the join token).
@@ -83,7 +84,7 @@ async function eraseAgentData(tx: TransactionSql, t: string, ids: string[], emai
     (select count(*)::int from poll_answers where tenant_id = ${t} and registration_id = any(${ids}::uuid[])) as poll_answers,
     (select count(*)::int from followup_drafts where tenant_id = ${t} and registration_id = any(${ids}::uuid[])) as followup_drafts,
     (select count(*)::int from webhook_deliveries d join live_events e on e.id = d.event_id
-      where d.tenant_id = ${t} and e.registration_id = any(${ids}::uuid[])) as webhook_deliveries`;
+      where d.tenant_id = ${t} and (e.registration_id = any(${ids}::uuid[]) or d.registration_id = any(${ids}::uuid[]))) as webhook_deliveries`;
   await tx`update webinars set live_state = live_state || '{"pinned":null}'::jsonb
     where tenant_id = ${t} and live_state->'pinned'->>'event_id' in (
       select id::text from live_events where tenant_id = ${t} and registration_id = any(${ids}::uuid[]) and type = 'chat.message')`;

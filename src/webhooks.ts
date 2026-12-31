@@ -16,10 +16,16 @@ import { err, errorLog, invalid, parseBody, type Env } from './http.js';
  * send time, so an erasure (cascade on live_events) removes it.
  */
 
-/** The public event types a webhook can subscribe to (a subset of live_events.type). */
+/**
+ * The public event types a webhook can subscribe to: a subset of live_events.type, plus attendee.summary (one per
+ * registration, sent when the webinar ends; migration 025).
+ */
 export const WEBHOOK_EVENTS = [
   'registration.created', 'webinar.live', 'webinar.ended', 'cta.clicked', 'chat.message', 'poll.answered', 'followup.sent',
+  'attendee.summary',
 ] as const;
+/** Body format: standard (envelope with data) or ghl (one flat JSON object, for a GoHighLevel Inbound Webhook). */
+export const WEBHOOK_FORMATS = ['standard', 'ghl'] as const;
 export const MAX_WEBHOOKS = 10;
 export const MAX_ATTEMPTS = 8;
 /** Wait after failed attempt n (1-based): 1 min, 5 min, 30 min, 2 h, 6 h, 12 h, 24 h; attempt 8 failing gives up. */
@@ -100,16 +106,19 @@ const createSchema = z.object({
   events: z.array(z.enum(WEBHOOK_EVENTS)).min(1).max(WEBHOOK_EVENTS.length)
     .refine((e) => new Set(e).size === e.length, 'events must not repeat'),
   description: z.string().trim().max(200).optional(),
-}).strict();
+  format: z.enum(WEBHOOK_FORMATS).optional(),
+}).strict().refine((b) => b.format !== 'ghl' || (b.events.length === 1 && b.events[0] === 'attendee.summary'),
+  { message: 'format ghl sends only attendee.summary: use events ["attendee.summary"]', path: ['format'] });
 
 const pageQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional(),
   cursor: z.string().regex(/^[1-9]\d{0,18}$/).optional(),
 }).strict();
 
-const HOOK_COLS = 'id, url, events, description, active, disabled_at, consecutive_failures, created_at';
+const HOOK_COLS = 'id, url, events, format, description, active, disabled_at, consecutive_failures, created_at';
 // ids as text in both the plain query and json_agg (bigint would be a string in one and a number in the other)
-const DELIVERY_COLS = `d.id::text as id, d.event_id::text as event_id, e.type as event_type, d.status, d.attempts,
+const DELIVERY_COLS = `d.id::text as id, d.event_id::text as event_id,
+  case when d.registration_id is null then e.type else 'attendee.summary' end as event_type, d.registration_id, d.status, d.attempts,
   case when d.status = 'pending' then d.next_attempt_at end as next_attempt_at, d.last_status, d.last_error, d.delivered_at, d.created_at`;
 
 export function registerWebhooks(app: Hono<Env>, ctx: AgenticCtx): void {
@@ -139,8 +148,8 @@ export function registerWebhooks(app: Hono<Env>, ctx: AgenticCtx): void {
       const [count] = await tx<{ n: number }[]>`select count(*)::int as n from webhooks where tenant_id = ${tenantId}`;
       if (count!.n >= MAX_WEBHOOKS) return null;
       const [h] = await tx`
-        insert into webhooks (tenant_id, url, events, secret, description)
-        values (${tenantId}, ${b.url}, ${b.events as string[]}, ${secret}, ${b.description || null})
+        insert into webhooks (tenant_id, url, events, secret, description, format)
+        values (${tenantId}, ${b.url}, ${b.events as string[]}, ${secret}, ${b.description || null}, ${b.format ?? 'standard'})
         returning ${tx.unsafe(HOOK_COLS)}`;
       return h;
     });
@@ -217,8 +226,8 @@ export const pinnedPost: Post = (url, address, headers, body, signal) => new Pro
 });
 
 type Claimed = {
-  id: string; webhook_id: string; attempts: number; url: string; secret: string; live: boolean;
-  event_id: string; type: string; webinar_id: string; registration_id: string | null; data: Record<string, unknown>; event_at: Date;
+  id: string; webhook_id: string; attempts: number; url: string; secret: string; live: boolean; format: string;
+  tenant_id: string; summary: boolean; event_id: string; type: string; webinar_id: string; registration_id: string | null; data: Record<string, unknown>; event_at: Date;
 };
 
 /** The JSON body of a delivery, built from the live event now (never stored). */
@@ -263,9 +272,11 @@ export async function tick(sql: Sql, opts: WebhookWorkerOpts = {}): Promise<{ de
                    where d.status = 'pending' and d.next_attempt_at <= ${now}
                      and not exists (select 1 from tenants t where t.id = d.tenant_id and t.deletion_requested_at is not null)
                    order by d.next_attempt_at limit ${opts.batch ?? 50} for update of d skip locked)
-      returning id, webhook_id, event_id, attempts)
-    select c.id, c.webhook_id, c.attempts, h.url, h.secret, (h.active and h.disabled_at is null) as live,
-           e.id as event_id, e.type, e.webinar_id, e.registration_id, e.data, e.created_at as event_at
+      returning id, webhook_id, event_id, registration_id, attempts)
+    select c.id, c.webhook_id, c.attempts, h.url, h.secret, h.format, (h.active and h.disabled_at is null) as live,
+           e.tenant_id, c.registration_id is not null as summary, e.id as event_id,
+           case when c.registration_id is null then e.type else 'attendee.summary' end as type, e.webinar_id,
+           coalesce(c.registration_id, e.registration_id) as registration_id, e.data, e.created_at as event_at
     from c join webhooks h on h.id = c.webhook_id join live_events e on e.id = c.event_id
     order by c.id`;
 
@@ -324,7 +335,17 @@ export async function tick(sql: Sql, opts: WebhookWorkerOpts = {}): Promise<{ de
       }
       address = addrs[0]!;
     }
-    const body = JSON.stringify(payload(r));
+    let body: string;
+    if (r.summary) {
+      // Built now from the call-list scoring (lazy import: this module stays light for the MCP tool definitions).
+      const { attendeeSummary } = await import('./followups.js');
+      const data = await attendeeSummary(sql, r.tenant_id, r.webinar_id, r.registration_id!, now);
+      if (!data) { await failed(r, null, 'registration or webinar no longer exists', true); return false; }
+      const id = `evt_${r.event_id}_${r.registration_id}`;
+      body = JSON.stringify(r.format === 'ghl'
+        ? { event: r.type, event_id: id, ...data }
+        : { ...payload({ ...r, registration_id: null, data }), id });
+    } else body = JSON.stringify(payload(r));
     let status: number;
     try {
       status = await post(r.url, address, {

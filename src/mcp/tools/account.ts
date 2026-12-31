@@ -29,6 +29,7 @@ export const accountTools: ToolDef[] = [
       + 'Give only what changes. Needs an admin key. Returns the new values and changes [{field, from, to}].',
     scope: 'admin',
     kind: 'write',
+    idempotent: true,
     rest: 'PATCH /v1/tenant',
     diffFrom: 'GET /v1/tenant',
     inputSchema: {
@@ -56,6 +57,8 @@ export const accountTools: ToolDef[] = [
       + 'Give the link to the user; never open it yourself. Fails with not_stripe_tenant when the account is not billed through Stripe. Needs an admin key.',
     scope: 'admin',
     kind: 'write',
+    readOnly: true,
+    openWorld: true,
     rest: 'POST /v1/billing/portal',
     inputSchema: {},
   }),

@@ -183,5 +183,5 @@ configs. Egress runs with host networking and `SYS_ADMIN` (Chrome sandbox). In p
 One 1080p30 room composite (speaker layout, one 720p host camera) measured **2.5 to 6 CPU cores (typically 3 to 4) and 1.0 to 1.4 GB RAM**
 in the egress container (docker stats every 5 s while recording, three runs on a busy host). A 2 vCPU server cannot record next to
 LiveKit; put egress and the transcode on a 4+ dedicated vCPU machine, or a second server that joins the same Redis.
-Egress refuses a new job when its `cpu_cost` budget is used up (`room_composite_cpu_cost: 3`), so a full
+Egress refuses a new job when its `cpu_cost` budget is used up (`room_composite_cpu_cost: 4`), so a full
 server fails a recording (status `failed`, error logged) instead of degrading the live room.

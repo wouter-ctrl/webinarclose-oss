@@ -69,6 +69,20 @@ describe('MCP server', () => {
     expect(tools.find((t) => t.name === 'get_recording_download')!.annotations?.readOnlyHint).toBe(true);
   });
 
+  it('every tool carries all five annotations; list_/get_ tools are read only, destructive ones need confirm', async () => {
+    const { tools } = await (await connect(keyA)).listTools();
+    expect(tools).toHaveLength(TOOLS.length);
+    for (const t of tools) {
+      const a = t.annotations!;
+      expect(a?.title, t.name).toBeTruthy();
+      for (const h of ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint'] as const) expect(typeof a[h], `${t.name} ${h}`).toBe('boolean');
+      if (/^(list|get)_/.test(t.name)) expect(a.readOnlyHint, t.name).toBe(true);
+      if (a.readOnlyHint) expect(a.destructiveHint, t.name).toBe(false);
+      if (a.destructiveHint) expect(t.inputSchema.properties, t.name).toHaveProperty('confirm');
+    }
+    for (const n of ['send_followup', 'register_attendee', 'send_test_email']) expect(tools.find((t) => t.name === n)!.annotations?.openWorldHint, n).toBe(true);
+  });
+
   it('agent flow: create -> list -> register -> report -> end, with math done in code', async () => {
     const c = await connect(keyA);
     const created = await tool(c, 'create_webinar', { title: 'Close more deals', starts_at: '2026-12-01T15:00:00Z', duration_min: 60, max_viewers: 80 });
@@ -159,7 +173,7 @@ describe('MCP server', () => {
       'oauth_not_allowed', 'live_key_required', 'webinar_live', 'webinar_full', 'server_full', 'poll_closed',
       'payload_too_large', 'livekit_unavailable', 'registration_not_found', 'slug_taken', 'plan_required',
       'export_in_progress', 'not_stripe_tenant', 'refund_needs_review', 'billing_not_configured', 'stripe_error', 'addon_unavailable', 'billing_not_active', 'payment_failed',
-      'internal_error', 'not_ended', 'webinar_started',
+      'internal_error', 'not_ended', 'webinar_started', 'presenter_limit',
       'not_ready', 'recording_expired', 'storage_not_configured', 'storage_error', 'egress_failed', 'processing', 'recording',
       'already_recording', 'no_recording', 'upload_missing', 'upload_mismatch', 'suppressed', 'mail_not_configured',
     ]);

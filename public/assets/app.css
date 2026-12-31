@@ -181,6 +181,9 @@ tr.revoked code{text-decoration:line-through}
 .stage .stage__pip[hidden]{display:none}
 .stage__st{position:absolute;left:0;right:0;bottom:0;margin:0;padding:12px;text-align:center;background:rgba(23,11,22,.8);font-size:15px}
 .stage__st:empty{display:none}
+.studio__others{display:flex;flex-wrap:wrap;gap:8px}
+.studio__others video{width:calc((100% - 16px)/3);min-width:120px;aspect-ratio:16/9;object-fit:contain;border-radius:var(--r-sm);background:var(--deep)}
+.studio__others:empty,.studio__others audio{display:none}
 .devices{display:grid;gap:0}
 .meter{height:10px;background:var(--deep);border-radius:var(--pill);overflow:hidden;margin-top:12px}
 .meter span{display:block;height:100%;width:0;background:var(--sand);transition:width 80ms linear}

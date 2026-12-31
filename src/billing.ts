@@ -17,6 +17,7 @@ import { claimPage, hostCsp, sendPage, signupPage, type ClaimView, type SignupSt
 import { csrfToken, currentSession, startSession } from './session.js';
 import { platformAvailable } from './agent.js';
 import { StripeError, stripeClient, stripeKeyMode, verifyStripeSignature, type PlanPrices, type StripeClient, type StripeConfig } from './stripe.js';
+import { oauthSignupSource, takeOAuthReturn } from './oauth.js';
 
 const CLAIM_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CHECKOUT_RATE_MAX = 10; // checkout sessions per address per 10 minutes
@@ -85,6 +86,28 @@ interface CheckoutSession {
   id: string; mode?: string; payment_status?: string; currency?: string; amount_subtotal?: number;
   customer?: string | null; subscription?: string | null; metadata?: Record<string, string> | null;
   customer_email?: string | null; customer_details?: { email?: string | null; name?: string | null } | null;
+  recovered_from?: string | null; consent?: { promotions?: string | null } | null;
+  after_expiration?: { recovery?: { enabled?: boolean; url?: string | null; expires_at?: number | null } | null } | null;
+}
+
+export const RECOVERY_MAIL_GAP_MS = 30 * 86_400_000; // at most one recovery mail per address per 30 days
+const RECOVERY_DELAY_MS = 10 * 60_000; // a short pause: a buyer who comes back on their own in the meantime gets nothing
+
+export type RecoverySkip = 'no_recovery_url' | 'no_consent' | 'no_email' | 'recovery_expired';
+/**
+ * Whether an expired checkout session may get one recovery mail. Pure, so it is tested directly.
+ * Needs Stripe's recovery URL (WC_CHECKOUT_RECOVERY=on made the session), an email, and an explicit promotions
+ * opt-in from the consent box: abandoned-cart mail is promotional mail (docs.stripe.com/payments/checkout/abandoned-carts).
+ */
+export function checkRecovery(s: CheckoutSession, nowMs: number):
+  { ok: true; email: string; url: string; lang: 'en' | 'nl'; plan: string | null } | { ok: false; reason: RecoverySkip } {
+  const rec = s.after_expiration?.recovery;
+  if (!rec?.enabled || !rec.url || !/^https:\/\//.test(rec.url)) return { ok: false, reason: 'no_recovery_url' };
+  if (rec.expires_at && rec.expires_at * 1000 <= nowMs) return { ok: false, reason: 'recovery_expired' };
+  if (s.consent?.promotions !== 'opt_in') return { ok: false, reason: 'no_consent' };
+  const email = (s.customer_details?.email ?? s.customer_email ?? '').trim().toLowerCase();
+  if (!email || !email.includes('@')) return { ok: false, reason: 'no_email' };
+  return { ok: true, email, url: rec.url, lang: s.metadata?.lang === 'nl' ? 'nl' : 'en', plan: s.metadata?.plan ?? null };
 }
 
 export type CheckoutRejection = 'not_subscription' | 'not_paid' | 'wrong_currency' | 'unknown_plan' | 'price_mismatch' | 'missing_ids';
@@ -168,7 +191,7 @@ const invoiceSubscription = (o: Record<string, unknown>): string | undefined => 
   return typeof v === 'string' ? v : typeof v === 'object' && v && typeof (v as { id?: unknown }).id === 'string' ? (v as { id: string }).id : undefined;
 };
 
-export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, 'stripe' | 'livekitUrl' | 'trustProxy' | 'agent'>, deps: { stripe?: StripeClient; now?: () => Date }) {
+export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, 'stripe' | 'livekitUrl' | 'trustProxy' | 'agent' | 'oauthSignup'>, deps: { stripe?: StripeClient; now?: () => Date }) {
   const cfg: StripeConfig | undefined = appCfg.stripe;
   const stripe = deps.stripe ?? (cfg ? stripeClient(cfg) : undefined);
   const now = deps.now ?? (() => new Date());
@@ -268,7 +291,7 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
     if (agent && !addonSellable()) return signupView(c, { ...back, agent: false, notice: FORM_ERRORS.plan_unavailable[langOf(c)] }, 400);
     checkouts.hit(ip);
     try {
-      const s = await stripe.createCheckoutSession(d.plan, d.email, agent, { name: d.name, company: d.company, lang: langOf(c) });
+      const s = await stripe.createCheckoutSession(d.plan, d.email, agent, { name: d.name, company: d.company, lang: langOf(c), source: appCfg.oauthSignup ? oauthSignupSource(c) : undefined });
       return c.redirect(s.url, 303);
     } catch (e) {
       console.error(...errorLog(e));
@@ -315,7 +338,9 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
       const token = await startSession(c, sql, result.tenant_id, 'claim', now());
       if (!wantsJson) {
         await sql`update app_sessions set welcome_key_sealed = ${seal(result.api_key, token)} where token_hash = ${hashKey(token)}`;
-        return c.redirect('/app', 303);
+        // WC_OAUTH_SIGNUP=on: a buyer who came from an MCP client's login-first page goes back to its consent screen
+        // (takeOAuthReturn only accepts /oauth/authorize paths). Consent still needs their click; the key waits in /app.
+        return c.redirect((appCfg.oauthSignup && takeOAuthReturn(c)) || '/app', 303);
       }
     }
     const { mailed, ...data } = result;
@@ -380,10 +405,39 @@ export function registerBilling(app: Hono<Env>, sql: Sql, appCfg: Pick<Config, '
         await insertKey(tx as unknown as Sql, t!.id, key, mode);
         await tx`insert into key_claims (checkout_hash, tenant_id, sealed, expires_at)
                  values (${checkoutHash(s.id)}, ${t!.id}, ${seal(key, s.id)}, ${new Date(now().getTime() + CLAIM_TTL_MS)})`;
-        await tx`insert into events (tenant_id, type, payload) values (${t!.id}, 'tenant_provisioned', ${tx.json({ plan: check.plan, agent_addon: check.agent })})`;
+        await tx`insert into events (tenant_id, type, payload) values (${t!.id}, 'tenant_provisioned', ${tx.json({ plan: check.plan, agent_addon: check.agent, ...(meta.source ? { source: meta.source } : {}) })})`;
+        // Bought through a recovery link (checkout.session.expired below): the measure of whether those mails pay off.
+        if (s.recovered_from) await tx`insert into events (tenant_id, type, payload) values (${t!.id}, 'checkout_recovered', ${tx.json({ session: s.id, recovered_from: s.recovered_from, plan: check.plan })})`;
         // Welcome mail with a link to log in to the dashboard. Never the key.
         if (email) await enqueueAccountMail(tx as unknown as Sql, { tenantId: t!.id, kind: 'welcome', to: email.toLowerCase(), lang }, now());
         return { tenant_id: t!.id, provisioned: true };
+      }
+
+      // Abandoned checkout: always counted (otherwise invisible), and with WC_CHECKOUT_RECOVERY=on at most one mail
+      // with Stripe's recovery link. Never to an address that already has an account, never twice in 30 days.
+      if (event.type === 'checkout.session.expired') {
+        const s = obj as unknown as CheckoutSession;
+        const r = checkRecovery(s, now().getTime());
+        let reason: string | null = r.ok ? null : r.reason;
+        if (r.ok && !cfg.checkoutRecovery) reason = 'recovery_off';
+        if (r.ok && !reason) {
+          const [hit] = await tx<{ why: string }[]>`
+            select 'customer' as why from tenants where lower(billing_email) = ${r.email}
+            union all select 'already_mailed' from mail_outbox where kind = 'checkout_recovery' and to_email = ${r.email}
+              and created_at > ${new Date(now().getTime() - RECOVERY_MAIL_GAP_MS)}
+            union all select 'suppressed' from mail_suppressions where email = ${r.email} and tenant_id is null
+            limit 1`;
+          reason = hit?.why ?? null;
+        }
+        const mailed = r.ok && !reason;
+        if (mailed) {
+          const sendAt = new Date(now().getTime() + RECOVERY_DELAY_MS);
+          await tx`insert into mail_outbox (tenant_id, kind, to_email, lang, secret, meta, send_at, next_attempt_at, created_at)
+                   values (null, 'checkout_recovery', ${r.email}, ${r.lang}, ${r.url}, ${tx.json({ plan: r.plan })}, ${sendAt}, ${sendAt}, ${now()})`;
+        }
+        // No address in the event: the plan and why it was or was not mailed are enough to count the funnel.
+        await tx`insert into events (type, payload) values ('checkout_abandoned', ${tx.json({ session: s.id ?? null, plan: s.metadata?.plan ?? null, ...(s.metadata?.source ? { source: s.metadata.source } : {}), consent: s.consent?.promotions ?? null, mailed, reason })})`;
+        return { abandoned: true, mailed };
       }
 
       if (event.type === 'customer.subscription.deleted') {

@@ -434,6 +434,10 @@ footer a{color:#4b5563;font-weight:500;display:inline-block;padding:8px}
 .player .st{position:absolute;inset:auto 0 0 0;margin:0;padding:12px;color:#fff;font-size:14px;text-align:center;background:linear-gradient(transparent,rgba(0,0,0,.6))}
 .player .unmute{position:absolute;top:12px;left:50%;transform:translateX(-50%);min-height:44px;padding:10px 18px;border:0;border-radius:999px;background:#fff;color:#111827;font:inherit;font-weight:700;cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,.3)}
 .player .pip{position:absolute;right:12px;bottom:12px;width:28%;height:auto;aspect-ratio:16/9;object-fit:cover;border-radius:10px;border:2px solid #fff;background:#000}
+.player audio{display:none}
+.player-row{display:flex;justify-content:center;gap:8px;margin-top:8px}
+.player-row[hidden]{display:none}
+.player-row video{flex:1 1 0;min-width:0;max-width:240px;aspect-ratio:16/9;object-fit:cover;border-radius:10px;background:#000}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .chat{margin-top:20px;border:1px solid #e5e7eb;border-radius:16px;padding:16px}
 .chat h2{font-size:17px;margin:0 0 8px}
@@ -711,6 +715,7 @@ ${calendar}
 <button type="button" class="unmute" hidden>${t.unmute}</button>
 <p class="st" role="status">${t.connecting}</p>
 </div>
+<div class="player-row" id="player-row" hidden></div>
 ${liveExtras(t)}
 ${chatPanel(t, { name: p.hosts?.[0]?.name ?? opts.host ?? '', behalf: t.chat_ai_behalf, notice: t.chat_ai_notice })}`;
       break;

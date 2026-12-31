@@ -100,6 +100,7 @@ export const liveTools: ToolDef[] = [
       + `text. ${LIVE_ONLY} Example: {webinar_id, text: "Good question! Pricing starts at 49 euro a month."}`,
     scope: 'write',
     kind: 'write',
+    openWorld: true,
     rest: 'POST /v1/webinars/:id/live/chat',
     params: { id: 'webinar_id' },
     inputSchema: {
@@ -165,6 +166,7 @@ export const liveTools: ToolDef[] = [
       + 'Example: {webinar_id, question: "What is your team size?", options: ["1-10", "11-50", "51+"]}',
     scope: 'write',
     kind: 'write',
+    openWorld: true,
     rest: 'POST /v1/webinars/:id/live/polls',
     params: { id: 'webinar_id' },
     inputSchema: {

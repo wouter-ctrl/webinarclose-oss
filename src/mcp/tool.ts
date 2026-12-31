@@ -35,7 +35,7 @@ export const ERROR_CODES = [
   'oauth_not_allowed', 'live_key_required', 'webinar_live', 'webinar_full', 'server_full', 'poll_closed',
   'payload_too_large', 'livekit_unavailable', 'registration_not_found', 'slug_taken', 'plan_required',
   'export_in_progress', 'not_stripe_tenant', 'refund_needs_review', 'billing_not_configured', 'stripe_error', 'addon_unavailable', 'billing_not_active', 'payment_failed',
-  'internal_error', 'not_ended', 'webinar_started',
+  'internal_error', 'not_ended', 'webinar_started', 'presenter_limit',
   'not_ready', 'recording_expired', 'storage_not_configured', 'storage_error', 'egress_failed', 'processing', 'recording',
   'already_recording', 'no_recording', 'upload_missing', 'upload_mismatch', 'suppressed', 'mail_not_configured',
 ] as const;
@@ -66,7 +66,9 @@ export interface ToolDef<S extends z.ZodRawShape = z.ZodRawShape> {
   scope: Scope; // lowest key scope that sees and may call the tool
   kind: 'read' | 'write';
   destructive?: boolean; // adds a required `confirm` input (unless inputSchema has its own) and destructiveHint
-  idempotent?: boolean; // idempotentHint
+  idempotent?: boolean; // idempotentHint (read tools always are)
+  openWorld?: boolean; // openWorldHint: reaches people or systems outside the account (sends mail, text live viewers see, Stripe, a webhook URL)
+  readOnly?: boolean; // readOnlyHint for a write-kind tool that changes nothing of the account (get_billing_portal_link)
   rest: RestRoute; // 'METHOD /v1/path/:param', the one route this tool calls; its OpenAPI operationId is `name`
   inputSchema: S; // zod shape, without the runtime inputs (dry_run, idempotency_key, confirm)
   /** Path parameter -> input field, when they differ (e.g. { id: 'webinar_id' }). Default: same name. */
@@ -192,13 +194,16 @@ export async function runTool(def: ToolDef, api: ApiClient, input: Record<string
   }
 }
 
-const annotations = (def: ToolDef) => {
-  const a = {
-    ...(def.kind === 'read' ? { readOnlyHint: true } : {}),
-    ...(def.destructive ? { destructiveHint: true } : {}),
-    ...(def.idempotent ? { idempotentHint: true } : {}),
+/** MCP tool annotations, every hint explicit (directory reviews require them). The server card uses the same. */
+export const toolAnnotations = (def: ToolDef) => {
+  const readOnly = def.kind === 'read' || def.readOnly === true;
+  return {
+    title: def.title,
+    readOnlyHint: readOnly,
+    destructiveHint: !readOnly && def.destructive === true,
+    idempotentHint: readOnly || def.idempotent === true,
+    openWorldHint: def.openWorld === true,
   };
-  return Object.keys(a).length ? a : undefined;
 };
 
 /**
@@ -213,7 +218,7 @@ export function registerTools(server: McpServer, api: ApiClient, tools: readonly
       description: def.description,
       inputSchema: inputShape(def),
       outputSchema: output,
-      annotations: annotations(def),
+      annotations: toolAnnotations(def),
       _meta: { group: def.group, scope: def.scope, rest: def.rest },
     }, (input: Record<string, unknown>) => runTool(def, api, input));
   }

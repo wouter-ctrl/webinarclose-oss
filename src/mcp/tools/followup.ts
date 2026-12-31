@@ -54,6 +54,7 @@ export const followupTools: ToolDef[] = [
       + '(invalid_request). Returns the same shape as get_email_texts. Use send_test_email to check the result.',
     scope: 'write',
     kind: 'write',
+    idempotent: true,
     rest: 'PATCH /v1/webinars/:id/emails',
     params: { id: 'webinar_id' },
     inputSchema: { webinar_id: webinarId, confirmation: textPatch, reminder_24h: reminderPatch, reminder_1h: reminderPatch, live: livePatch },
@@ -67,6 +68,7 @@ export const followupTools: ToolDef[] = [
       + 'Max 10 per hour (rate_limited). no_account_email when the account has no email address.',
     scope: 'write',
     kind: 'write',
+    openWorld: true,
     rest: 'POST /v1/webinars/:id/emails/test',
     params: { id: 'webinar_id' },
     inputSchema: { webinar_id: webinarId, kind: z.enum(KINDS).describe('Which email to sample') },
@@ -171,6 +173,7 @@ export const followupTools: ToolDef[] = [
       + 'before that it fails with not_ended; drafts and approvals can be prepared earlier. Try dry_run first.',
     scope: 'write',
     kind: 'write',
+    openWorld: true,
     rest: 'POST /v1/webinars/:id/followups/send',
     params: { id: 'webinar_id' },
     inputSchema: {

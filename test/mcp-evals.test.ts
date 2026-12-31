@@ -233,6 +233,8 @@ describe('dry run of every write changes nothing', () => {
       'POST /v1/webinars/:id/recording/stop': ['POST', `/v1/webinars/${vars.W}/recording/stop`, undefined, 503, 'storage_not_configured'],
       'POST /v1/webinars/:id/recordings/upload': ['POST', `/v1/webinars/${vars.W}/recordings/upload`, { content_type: 'video/mp4', size_bytes: 1000 }, 503, 'storage_not_configured'],
       'POST /v1/webinars/:id/recordings/:rid/complete': ['POST', `/v1/webinars/${vars.W}/recordings/${id}/complete`, undefined, 503, 'storage_not_configured'],
+      'POST /v1/webinars/:id/presenters': ['POST', `/v1/webinars/${vars.W}/presenters`, { name: 'Sam' }, 200],
+      'DELETE /v1/webinars/:id/presenters/:pid': ['DELETE', `/v1/webinars/${vars.W}/presenters/${id}`, undefined, 404, 'not_found'],
       'DELETE /v1/webinars/:id/recordings/:rid': ['DELETE', `/v1/webinars/${vars.W}/recordings/${id}`, undefined, 404, 'not_found'],
       'POST /v1/webinars/:id/replay/send': ['POST', `/v1/webinars/${vars.ENDED}/replay/send`, {}, 409, 'no_recording'],
     };

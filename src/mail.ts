@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Sql } from './db.js';
 import { endsAt, esc, formatDay, googleCalendarUrl, ics, replayOpen, replaySettings, replayUntil, type Page, type WebinarRow } from './page.js';
-import { isReplayKind, isTransactional, renderAccountMail, renderFollowup, renderMail, type AccountMailKind, type MailKind } from './mail-templates.js';
+import { isReplayKind, isTransactional, renderAccountMail, renderCheckoutRecoveryMail, renderFollowup, renderMail, type AccountMailKind, type MailKind } from './mail-templates.js';
 import { billingOk, mailDailyCap, type Plan } from './plans.js';
 import { errorLog } from './http.js';
 import { DEFAULT_OFFSET, SCHEDULE_KINDS, dueOf, fromHeader, isScheduleKind, replyToHeader, scheduleOf, type ScheduleKind } from './mail-schedule.js';
@@ -208,9 +208,9 @@ export const LOGIN_TTL_MS = 15 * 60_000;
  * followup: an approved follow-up draft (followup_drafts.outbox_id = this row), to the registrant.
  * test: a sample of one registrant mail kind (meta {webinar_id, kind}) to the account owner's own address (to_email).
  */
-export type OutboxKind = MailKind | AccountMailKind | 'followup' | 'test' | 'support_forward';
-// tenant_id is null only for support_forward (operator mail, migrations/020).
-type Row = { id: string; kind: OutboxKind; attempts: number; send_at: Date; registration_id: string | null; tenant_id: string | null; to_email: string | null; lang: string | null; secret: string | null; last_error: string | null; meta: { webinar_id?: string; kind?: MailKind }; recording_id: string | null; support_message_id: string | null };
+export type OutboxKind = MailKind | AccountMailKind | 'followup' | 'test' | 'support_forward' | 'checkout_recovery';
+// tenant_id is null only for support_forward (operator mail, migrations/020) and checkout_recovery (no tenant yet, migrations/026).
+type Row = { id: string; kind: OutboxKind; attempts: number; send_at: Date; registration_id: string | null; tenant_id: string | null; to_email: string | null; lang: string | null; secret: string | null; last_error: string | null; meta: { webinar_id?: string; kind?: MailKind; plan?: string }; recording_id: string | null; support_message_id: string | null };
 type SupportCtx = { id: string; received_at: Date; from_email: string; from_header: string | null; to_emails: string[]; subject: string; text: string | null; html: string | null };
 type Draft = { outbox_id: string; subject: string; body: string };
 /** Settings > Email of the tenant: From display name, Reply-To, footer line (migrations/021). */
@@ -330,7 +330,8 @@ async function round_(sql: Sql, o: OutboxOptions, limit: number, out: { sent: nu
         // A login link is useless once its token expired; nothing to send without the token or the address.
         // A test mail needs its webinar (of this tenant) and goes within the hour or not at all.
         const tw = row.kind === 'test' ? testWebinars.get(row.meta?.webinar_id ?? '') : undefined;
-        const stale = (row.kind === 'login' && (!row.secret || now.getTime() >= row.send_at.getTime() + LOGIN_TTL_MS))
+        const stale = (row.kind === 'checkout_recovery' && !row.secret)
+          || (row.kind === 'login' && (!row.secret || now.getTime() >= row.send_at.getTime() + LOGIN_TTL_MS))
           || (row.kind === 'test' && (!tw || tw.tenant_id !== row.tenant_id || now.getTime() >= row.send_at.getTime() + TEST_TTL_MS));
         const to = row.to_email?.toLowerCase();
         const suppressed = !!to && (suppressedTo.has(`*|${to}`) || suppressedTo.has(`${row.tenant_id}|${to}`));
@@ -344,7 +345,7 @@ async function round_(sql: Sql, o: OutboxOptions, limit: number, out: { sent: nu
           await sql`update mail_outbox set status = 'skipped', secret = null,
                     last_error = ${suppressed ? 'suppressed' : recGone ? 'recording_expired' : smGone ? 'support_message_gone' : null} where id = ${row.id}`;
           out.skipped++;
-        } else ready.push({ row, m: tw ? testMessage(row, tw, o) : sm ? supportForwardMessage(row, sm, o) : accountMessage(row, accounts.get(row.tenant_id ?? '') ?? '', o, rec) });
+        } else ready.push({ row, m: row.kind === 'checkout_recovery' ? checkoutRecoveryMessage(row, o) : tw ? testMessage(row, tw, o) : sm ? supportForwardMessage(row, sm, o) : accountMessage(row, accounts.get(row.tenant_id ?? '') ?? '', o, rec) });
         continue;
       }
       const c = ctx.get(row.registration_id);
@@ -448,6 +449,12 @@ function accountMessage(row: Row, account: string, o: OutboxOptions, rec?: RecCt
   const lang = row.lang ?? 'en';
   const vars = rec?.expires_at ? { title: rec.page.title ?? rec.title, date: formatDay(rec.expires_at, lang, rec.page.timezone) } : {};
   const m = renderAccountMail(kind, lang, account, link, vars);
+  return { to: row.to_email!, from: o.from, subject: m.subject, html: m.html, text: m.text, idempotencyKey: `${row.id}:${row.send_at.getTime()}` };
+}
+
+/** Abandoned checkout: Stripe's recovery URL (kept in secret until sent). Replies go to MAIL_FROM, so a question reaches a person. */
+function checkoutRecoveryMessage(row: Row, o: OutboxOptions): MailMessage {
+  const m = renderCheckoutRecoveryMail(row.lang ?? 'en', row.meta?.plan, row.secret!);
   return { to: row.to_email!, from: o.from, subject: m.subject, html: m.html, text: m.text, idempotencyKey: `${row.id}:${row.send_at.getTime()}` };
 }
 

@@ -357,7 +357,7 @@ describe('GET /v1/tenant/export', () => {
     expect(res.headers.get('content-disposition')).toBe(`attachment; filename="webinarclose-export-${A.tenantId}.json"`);
     const text = await res.text();
     const x = JSON.parse(text);
-    expect(Object.keys(x)).toEqual(['format', 'exported_at', 'tenant', 'api_keys', 'webinars', 'registrations', 'attendance', 'funnel_events', 'mail_outbox', 'events', 'recordings', 'mail_suppressions',
+    expect(Object.keys(x)).toEqual(['format', 'exported_at', 'tenant', 'api_keys', 'webinars', 'presenter_links', 'registrations', 'attendance', 'funnel_events', 'mail_outbox', 'events', 'recordings', 'mail_suppressions',
       'live_events', 'polls', 'poll_answers', 'followup_drafts', 'webhooks', 'webhook_deliveries', 'audit_log', 'idempotency_keys', 'oauth_clients', 'complete']);
     expect(x.complete).toBe(true);
     expect(x.format).toBe('webinarclose-export-v1');

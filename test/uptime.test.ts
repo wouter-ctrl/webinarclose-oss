@@ -103,6 +103,14 @@ describe('uptime checker end to end (local fakes, mail to a local Resend stub)',
     expect(mails).toHaveLength(3);
   });
 
+  it('a failed recording alerts on the first run', async () => {
+    deep = { ok: false, checks: { recordings: { ok: false, failed_24h: 1 } }, live: [] };
+    const env = { WC_UPTIME_API: `http://127.0.0.1:${apiPort}`, WC_UPTIME_LK: `http://127.0.0.1:${apiPort}/`, WC_UPTIME_STUN: `127.0.0.1:${udpPort}`,
+      WC_HEALTH_TOKEN: 'hc', WC_UPTIME_STATE: join(mkdtempSync(join(tmpdir(), 'wc-uptime-')), 'state.json'),
+      RESEND_API_KEY: 're_test', RESEND_API_URL: `http://127.0.0.1:${stubPort}`, WC_ALERT_EMAIL: 'owner@example.com' };
+    expect((await runOnce(env, 0)).alerts).toMatchObject([{ name: 'deep.recordings', kind: 'down' }]);
+  });
+
   it('an alert that could not be delivered is sent again on the next run', async () => {
     const env = { WC_UPTIME_API: `http://127.0.0.1:${apiPort}`, WC_UPTIME_LK: `http://127.0.0.1:${apiPort}/`, WC_UPTIME_STUN: `127.0.0.1:${udpPort}`,
       WC_UPTIME_STATE: join(mkdtempSync(join(tmpdir(), 'wc-uptime-')), 'state.json'), WC_ALERT_WEBHOOK: 'http://127.0.0.1:9/never' };

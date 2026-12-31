@@ -4,7 +4,8 @@ import { z } from 'zod';
 import type { Sql } from './db.js';
 import { err, INTERNAL_KEY_MODE, INTERNAL_TENANT, type Env } from './http.js';
 import { hashKey, unseal } from './keys.js';
-import { UUID, type Config } from './app.js';
+import { mintHostToken, UUID, type Config } from './app.js';
+import { roomName } from './live.js';
 import { mediaOrigin, type Storage } from './storage.js';
 import { clientIpOf, limiter } from './embed.js';
 import { enqueueAccountMail } from './mail.js';
@@ -20,13 +21,13 @@ import { agentCard, platformWhere } from './agent-views.js';
 import { agentOf } from './agent.js';
 import {
   consumeLoginToken, createLoginToken, csrfToken, csrfValid, currentSession, endAllSessions, endSession, peekLoginToken, sameOrigin, startSession,
-  SESSION_COOKIE, type Session,
+  isToken, SESSION_COOKIE, type Session,
 } from './session.js';
 import {
   accountPage, authConfirmPage, billingPage, connectPage, dashboardPage, duplicatePage, emailSettingsPage, emailsPage, generalPage, privacyPage, UNIT_MIN,
   type FormResult, type ListTab, type WebinarStats, loginPage, messagePage, pageEditorPage, registrantPage, registrantsPage, resultsPage,
   sendPage, studioPage, webinarPage, REG_FILTERS, TIER_LIST, type AccountInfo, type EmailsView, type LeadContextView, type RegFilter, type ApiWebinar, type CallFlash, type CallList, type FollowupDraft, type Funnel, type LoginState,
-  type Nav, type RecordingInfo, type Registrant, type Report, type Tier,
+  type Nav, type PresenterList, type RecordingInfo, type Registrant, type Report, type Tier,
 } from './host-views.js';
 
 // Login limits. Per address: enough for typos. Per email and address: a hard block (429) for one sender asking for one
@@ -313,12 +314,61 @@ export function registerHostApp(app: Hono<Env>, sql: Sql, cfg: Config, deps: { n
     if (s instanceof Response) return s;
     const w = await webinarOf(s, c.req.param('id'));
     if (!w) return notFound(c, s);
+    return overview(c, s, w);
+  });
+
+  /** fresh: the presenter link just made (shown once), or why making one failed. */
+  const overview = async (c: Context, s: Session, w: ApiWebinar, fresh: Omit<PresenterList, 'list'> = {}) => {
     const [t] = await sql<{ publishable_key: string }[]>`select publishable_key from tenants where id = ${s.tenantId}`;
     const b = base(c);
-    return page(c, webinarPage(nav(c, s), w, {
+    const presenters = await v1(s, 'GET', `/v1/webinars/${w.id}/presenters`);
+    // back: the language toggle must not return to the POST-only presenters path.
+    return page(c, webinarPage({ ...nav(c, s), back: `/app/webinars/${w.id}` }, w, {
       pageUrl: `${b}/w/${w.slug}`, icsUrl: `/w/${w.slug}/event.ics`,
       embedSnippet: `<div data-webinarclose-register="${w.id}" data-key="${t!.publishable_key}"></div>\n<script src="${b}/embed.js" async></script>`,
-    }, maxViewersFor(s.plan, cfg.planMaxViewers, cfg.maxConcurrentViewers), await recordingOf(s, w), await setupOf(s, w), await askPanelFor(kit, c, s, w.id)));
+    }, maxViewersFor(s.plan, cfg.planMaxViewers, cfg.maxConcurrentViewers), await recordingOf(s, w), await setupOf(s, w), await askPanelFor(kit, c, s, w.id),
+    presenters.status === 200 ? { list: presenters.json.presenters, ...fresh } : undefined));
+  };
+
+  app.post('/app/webinars/:id/presenters', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    const w = await webinarOf(s, c.req.param('id'));
+    if (!w) return notFound(c, s);
+    const name = String((await c.req.parseBody()).name ?? '');
+    const r = await v1(s, 'POST', `/v1/webinars/${w.id}/presenters`, JSON.stringify({ name }));
+    const t = nav(c, s).t;
+    return overview(c, s, w, r.status === 201 ? { link: r.json } : { error: r.json?.error?.code === 'presenter_limit' ? t.pres_full : t.pres_error });
+  });
+  app.post('/app/webinars/:id/presenters/:pid/revoke', async (c) => {
+    const s = await guard(c);
+    if (s instanceof Response) return s;
+    const w = await webinarOf(s, c.req.param('id'));
+    const pid = c.req.param('pid');
+    if (!w || !UUID.test(pid)) return notFound(c, s);
+    await v1(s, 'DELETE', `/v1/webinars/${w.id}/presenters/${pid}`);
+    return c.redirect(`/app/webinars/${w.id}#presenters`, 303);
+  });
+
+  // ---------- presenter invite link: this one webinar's studio, no account, no cookie ----------
+  const studioLimit = limiter(60, TEN_MIN);
+  app.get('/studio/:token', async (c) => {
+    const bare: Nav = { lang: langOf(c), t: hostCopyFor(langOf(c)), csrf: '', back: '/', hideLang: true }; // no nav(c): it sets a cookie
+    const ip = clientIpOf(c, cfg.trustProxy);
+    const over = studioLimit.over(ip);
+    studioLimit.hit(ip);
+    if (over) return page(c, messagePage(bare, bare.t.pres_bad_title, bare.t.pres_error), 429, false, true);
+    const token = c.req.param('token');
+    const [r] = isToken(token) ? await sql<{ link_id: string; name: string; id: string; tenant_id: string; title: string; status: string; page: { language?: string }; billing_status: string; past_due_since: Date | null; deletion_requested_at: Date | null }[]>`
+      select p.id as link_id, p.name, w.id, w.tenant_id, w.title, w.status, w.page, t.billing_status, t.past_due_since, t.deletion_requested_at
+      from presenter_links p join webinars w on w.id = p.webinar_id join tenants t on t.id = w.tenant_id
+      where p.token_hash = ${hashKey(token)} and p.revoked_at is null` : [];
+    if (!r || r.status === 'ended' || r.deletion_requested_at || !billingOk(r, now())) {
+      return page(c, messagePage(bare, bare.t.pres_bad_title, bare.t.pres_bad_body), 404, false, true);
+    }
+    const lang = r.page.language === 'nl' ? 'nl' : 'en';
+    const join = { livekit_url: cfg.livekitUrl, token: await mintHostToken(cfg, roomName(r.tenant_id, r.id), `host:${r.link_id}`, r.name) };
+    return page(c, studioPage({ ...bare, lang, t: hostCopyFor(lang) }, r as unknown as ApiWebinar, join, r.name), 200, true, true);
   });
 
   /** Overview checklist: page content, a test mail for this webinar, first registration. Tenant-filtered like every query here. */

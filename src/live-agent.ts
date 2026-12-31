@@ -13,6 +13,7 @@ import {
   pinPayload, pollEndPayload, pollResults, pollStartPayload, recentChat, viewersNow,
   type ChatRole, type EventActor, type LiveEvent, type LiveState, type PollRow,
 } from './live-events.js';
+import { presenterRevoked } from './presenters.js';
 
 /**
  * Live webinar agent hooks (PLAN.md sections 2 and 5, owner WP2). Agents act through /v1 (API key, scope checked by
@@ -458,6 +459,7 @@ export function registerLiveAgent(app: Hono<Env>, ctx: AgenticCtx): void {
     if (!claims.video?.roomJoin || !role) return err(c, 401, 'unauthorized', 'This token is not a webinar viewer or host token');
     const w = await webinarOf(tenantId, webinarId);
     if (!w) return err(c, 404, 'not_found', 'Webinar not found');
+    if (role === 'host' && await presenterRevoked(sql, identity)) return err(c, 401, 'unauthorized', 'This presenter link was revoked');
     if (role === 'host') return { w, role, identity, name: cleanName(claims.name ?? '') || hostName(w) };
     const regId = identity.slice(7);
     const [reg] = UUID.test(regId) ? await sql<{ id: string; name: string; join_token: string }[]>`

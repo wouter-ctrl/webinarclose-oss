@@ -26,7 +26,7 @@ refuse_if_live() {
   fi
 }
 up() {
-  local old oldc; old=$(cat "$BASE/livekit.yaml" 2>/dev/null || true); oldc=$(cat "$BASE/Caddyfile" 2>/dev/null || true)
+  local old oldc olde; old=$(cat "$BASE/livekit.yaml" 2>/dev/null || true); oldc=$(cat "$BASE/Caddyfile" 2>/dev/null || true); olde=$(cat "$BASE/egress.yaml" 2>/dev/null || true)
   cp "$BASE/releases/$1/deploy/Caddyfile" "$BASE/Caddyfile"
   sed -e "s/__LIVEKIT_API_KEY__/$LIVEKIT_API_KEY/" -e "s/__WC_PUBLIC_NIC__/${WC_PUBLIC_NIC:-eth0}/" -e "s/__WC_TURN_HOST__/$WC_TURN_HOST/" \
     "$BASE/releases/$1/deploy/livekit.prod.yaml" > "$BASE/livekit.yaml"
@@ -36,6 +36,8 @@ up() {
   # A changed livekit.yaml does not recreate the container; restart it then (this drops live rooms, so check again:
   # a webinar may have gone live during the build).
   if [ "$old" != "$(cat "$BASE/livekit.yaml")" ]; then refuse_if_live "restarting LiveKit"; docker restart webinarclose-livekit-1 >/dev/null; fi
+  # Same for egress.yaml (a restart ends running recordings, which only happen while a webinar is live).
+  if [ "$olde" != "$(cat "$BASE/egress.yaml")" ]; then refuse_if_live "restarting egress"; docker restart webinarclose-egress-1 >/dev/null; fi
   [ "$oldc" = "$(cat "$BASE/Caddyfile")" ] || docker exec webinarclose-caddy-1 caddy reload --config /etc/caddy/Caddyfile >/dev/null
 }
 healthy() {
@@ -46,6 +48,9 @@ healthy() {
   return 1
 }
 
+# A healthy API can still refuse every buyer: from 9 to 21 December 2026 a Stripe setting did, unnoticed.
+sellable() { compose "$1" exec -T api node_modules/.bin/tsx scripts/checkout-smoke.ts; }
+
 refuse_if_live "this deploy"
 compose "$R" build api caddy
 bash "$BASE/releases/$R/scripts/host-tune.sh"
@@ -53,11 +58,11 @@ compose "$R" up -d --wait postgres
 # Migrations are forward-only: a rollback runs old code on the new schema, so keep migrations additive.
 compose "$R" run --rm --no-deps api node_modules/.bin/tsx scripts/migrate.ts
 up "$R"
-if healthy; then
+if healthy && sellable "$R"; then
   ln -sfn "$BASE/releases/$R" "$BASE/current"
   echo "live: $R (previous: ${PREV:-none})"
 else
-  echo "health check failed for $R"
+  echo "health or checkout check failed for $R (a checkout failure can also come from a setting in $BASE/.env, which a rollback does not undo)"
   if [ -n "$PREV" ]; then up "$PREV" && healthy && echo "rolled back to $PREV"; fi
   exit 1
 fi

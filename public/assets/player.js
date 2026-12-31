@@ -11,37 +11,95 @@
   const reload = (ms) => setTimeout(() => location.reload(), ms);
   const room = new Room({ adaptiveStream: true });
   let hasVideo = false, elsewhere = false;
-  // Host screen share: the screen in the main video, the host camera small in the pip video.
-  let cam = null, screen = null;
+  // Up to 3 presenters. Screen share: the newest one in the main video, the active speaker's camera in the pip.
+  // No share: the active speaker's camera in the main video, the other cameras in the row below the player.
+  const rowEl = document.getElementById('player-row');
+  const HOLD_MS = 1500; // a new speaker takes the big picture only after talking this long; silence changes nothing
+  const cams = new Map(); // track -> presenter identity, oldest first
+  const screens = new Map(); // same, the last one is shown
+  const shown = new Map(); // camera or screen track -> { slot, e }
+  const off = new Set(); // muted cameras (camera turned off): no tile, their audio keeps playing
+  const audios = new Map(); // audio track -> its own <audio>: one element plays only one audio track
+  let speaker = '', next = '', hold = 0, sound = false;
   const showPip = (on) => { if (!pip) return; pip.hidden = !on; pip.style.display = on ? '' : 'none'; };
+  const unshow = (track) => {
+    const s = shown.get(track);
+    if (!s) return;
+    track.detach(s.e);
+    if (s.slot === 'row') s.e.remove();
+    shown.delete(track);
+  };
+  const camOf = (id) => [...cams].find(([t, who]) => who === id && !off.has(t))?.[0];
   const layout = () => {
+    const [screen, sharer] = [...screens].at(-1) || [];
     const share = screen && pip;
-    if (cam) { cam.detach(share ? video : pip || video); cam.attach(share ? pip : video); }
-    if (screen) screen.attach(video);
-    showPip(!!(share && cam));
-    hasVideo = !!(cam || screen);
+    const on = [...cams.keys()].filter((t) => !off.has(t));
+    const first = on[0];
+    const big = camOf(speaker) || (share && camOf(sharer)) || first;
+    const want = new Map();
+    if (screen) want.set(screen, video);
+    if (big) want.set(big, share ? pip : video);
+    if (!screen && rowEl) on.forEach((t) => { if (t !== big) want.set(t, 'row'); });
+    // Detach everything that moves first: an element holds one video track at a time.
+    [...shown].forEach(([t, s]) => { if (want.get(t) !== s.slot) unshow(t); });
+    want.forEach((slot, t) => {
+      if (shown.has(t)) return;
+      let e = slot;
+      if (slot === 'row') { e = t.attach(); rowEl.appendChild(e); } else t.attach(e);
+      shown.set(t, { slot, e });
+    });
+    if (rowEl) rowEl.hidden = ![...want.values()].includes('row');
+    showPip(!!(share && big));
+    hasVideo = !!(cams.size || screens.size);
     if (hasVideo) { say(''); play(); }
   };
   showPip(false);
   // Muted autoplay can still be refused (iOS Low Power Mode): then the same button starts playback on tap.
   const play = () => video.play().catch(() => { btn.hidden = false; });
-  room.on(RoomEvent.TrackSubscribed, (track) => {
-    if (track.kind !== Track.Kind.Video && track.kind !== Track.Kind.Audio) return;
+  const hear = (a) => { a.muted = !sound; a.play().catch(() => { btn.hidden = false; }); };
+  room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
     if (track.kind === Track.Kind.Video) {
-      if (track.source === Track.Source.ScreenShare) screen = track; else cam = track;
+      if (publication?.isMuted && track.source !== Track.Source.ScreenShare) off.add(track); // published with the camera off
+      (track.source === Track.Source.ScreenShare ? screens : cams).set(track, participant?.identity || '');
       return layout();
     }
-    track.attach(video); // one element: livekit adds audio and video to the same MediaStream
-    if (video.muted) btn.hidden = false;
-    play();
+    if (track.kind !== Track.Kind.Audio) return;
+    const a = track.attach();
+    el.appendChild(a);
+    audios.set(track, a);
+    hear(a);
+    if (!sound) btn.hidden = false;
   });
   room.on(RoomEvent.TrackUnsubscribed, (track) => {
+    if (track.kind !== Track.Kind.Video) {
+      track.detach();
+      audios.get(track)?.remove();
+      audios.delete(track);
+      return;
+    }
+    unshow(track);
     track.detach();
-    if (track.kind !== Track.Kind.Video) return;
-    if (track === screen) screen = null;
-    if (track === cam) cam = null;
+    cams.delete(track);
+    screens.delete(track);
+    off.delete(track);
     layout();
     if (!hasVideo) say(d.novideo);
+  });
+  const camMuted = (publication, muted) => {
+    const track = publication.track;
+    if (!cams.has(track)) return;
+    if (muted) off.add(track); else off.delete(track);
+    layout();
+  };
+  room.on(RoomEvent.TrackMuted, (publication) => camMuted(publication, true));
+  room.on(RoomEvent.TrackUnmuted, (publication) => camMuted(publication, false));
+  room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
+    const loudest = speakers.find((p) => camOf(p.identity))?.identity || '';
+    const candidate = loudest === speaker ? '' : loudest;
+    if (candidate === next) return;
+    next = candidate;
+    clearTimeout(hold);
+    if (next) hold = setTimeout(() => { speaker = next; next = ''; layout(); }, HOLD_MS);
   });
   // Host left (crash, reload, wifi): say so instead of a bare black player. They have 30 minutes to come back.
   const hostIn = () => [...room.remoteParticipants.values()].some((p) => p.identity.startsWith('host:'));
@@ -65,10 +123,13 @@
   });
   btn.addEventListener('click', () => {
     if (elsewhere) return location.reload();
+    sound = true;
+    btn.hidden = true;
     video.muted = false;
     video.play().catch(() => {});
+    audios.forEach(hear);
+    shown.forEach((s) => { if (s.e !== video) s.e.play?.().catch(() => {}); });
     room.startAudio();
-    btn.hidden = true;
   });
   const chatEl = document.getElementById('chat');
   const chat = chatEl && window.WcChat ? window.WcChat.attach(room, chatEl, { RoomEvent, isHost: false, token: d.token }) : null;
